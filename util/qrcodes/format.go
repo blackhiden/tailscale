@@ -17,6 +17,8 @@ const (
 	// FormatLarge will format QR codes with full block characters.
 	FormatLarge Format = "large"
 
-	// FormatSmall will format QR codes with full and half block characters.
+	// FormatSmall will format QR codes with full and half block characters,
+	// two QR code rows per line, using ANSI colors to render black modules on
+	// a white background.
 	FormatSmall Format = "small"
 )

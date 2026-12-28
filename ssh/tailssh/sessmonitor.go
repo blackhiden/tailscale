@@ -15,11 +15,52 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"time"
 )
 
 // hangupEscalation is the delay between SIGHUP and SIGKILL on session teardown.
 const hangupEscalation = 5 * time.Second
+
+// monExitRegistry matches exit notifications to child handles, including
+// notifications received before the session registers its waiter.
+type monExitRegistry struct {
+	mu      sync.Mutex
+	waiters map[monitorProcess]*monExitStatus
+	pending map[monitorProcess]int // exits received before registration
+}
+
+// dispatchExit is the monitorClient exit callback, called from the
+// client's read-loop goroutine.
+func (s *monExitRegistry) dispatchExit(pid monitorProcess, code int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch, ok := s.waiters[pid]; ok {
+		delete(s.waiters, pid)
+		ch.complete(code)
+		return
+	}
+	if s.pending == nil {
+		s.pending = make(map[monitorProcess]int)
+	}
+	s.pending[pid] = code
+}
+
+// registerSessionExit delivers and removes a pending exit, or registers
+// a waiter for a future notification.
+func (s *monExitRegistry) registerSessionExit(pid monitorProcess, ch *monExitStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if code, ok := s.pending[pid]; ok {
+		delete(s.pending, pid)
+		ch.complete(code)
+		return
+	}
+	if s.waiters == nil {
+		s.waiters = make(map[monitorProcess]*monExitStatus)
+	}
+	s.waiters[pid] = ch
+}
 
 func newMonExitStatus() *monExitStatus {
 	return &monExitStatus{done: make(chan struct{})}
@@ -34,13 +75,15 @@ func (s *monExitStatus) complete(code int) {
 // After dispatch, cancellation does not abandon the exec reply: a successful
 // launch always registers the child so run can terminate it and wait for exit.
 func (ss *sshSession) launchViaMonitor(cmd *exec.Cmd, envFile *os.File, stdio []*os.File, ctty bool) error {
+	ss.monitorLaunchMu.Lock()
+	defer ss.monitorLaunchMu.Unlock()
 	if len(stdio) != 3 {
 		return fmt.Errorf("internal error: monitor exec needs 3 stdio fds, got %d", len(stdio))
 	}
 	if err := ss.ctx.Err(); err != nil {
 		return err
 	}
-	mc, err := ss.conn.fwdMonitor()
+	mc, err := ss.conn.connMonitor()
 	if err != nil {
 		return err
 	}
@@ -49,7 +92,7 @@ func (ss *sshSession) launchViaMonitor(cmd *exec.Cmd, envFile *os.File, stdio []
 		return fmt.Errorf("exec on session monitor: %w", err)
 	}
 	exit := newMonExitStatus()
-	ss.conn.fwd.exits.registerSessionExit(child, exit)
+	ss.conn.monitor.exits.registerSessionExit(child, exit)
 	ss.monChild = child
 	ss.monExit = exit
 	ss.monDead = mc.Gone()
@@ -77,36 +120,24 @@ func (ss *sshSession) waitMonitorProcess() (code int, ok bool, err error) {
 	}
 }
 
-// hangupMonitorProcess sends SIGHUP, then SIGKILL after hangupEscalation if the
-// child has not exited. It returns false for directly launched sessions.
-func (ss *sshSession) hangupMonitorProcess() bool {
+// hangupMonitorProcess requests monitor termination if mandated is true.
+// It returns false for directly launched sessions. See [sshSession.hangupProcess].
+func (ss *sshSession) hangupMonitorProcess(mandated bool) bool {
 	if ss.monChild.PID == 0 {
 		return false
 	}
-	mc := ss.conn.fwdMonitorIfAny()
+	mc := ss.conn.connMonitorIfAny()
 	if mc == nil {
-		// Monitor teardown owns cleanup. Its reaped PIDs may already have
-		// been reused, so tailscaled must not signal them directly.
+		// Only the monitor may signal its child process groups.
+		return true
+	}
+	if !mandated {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := mc.Signal(ctx, ss.monChild, "SIGHUP"); err != nil {
-		ss.logf("ssh: SIGHUP session process group: %v", err)
+	if err := mc.Terminate(ctx, ss.monChild, knobDuration(sshHupEscalation(), hangupEscalation)); err != nil {
+		ss.logf("ssh: committing session termination: %v", err)
 	}
-	time.AfterFunc(hangupEscalation, func() { ss.escalateMonitorProcess(mc) })
 	return true
-}
-
-func (ss *sshSession) escalateMonitorProcess(mc *monitorClient) {
-	select {
-	case <-ss.monExit.done:
-		return
-	default:
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := mc.Signal(ctx, ss.monChild, "SIGKILL"); err != nil {
-		ss.vlogf("ssh: SIGKILL session process group: %v", err)
-	}
 }

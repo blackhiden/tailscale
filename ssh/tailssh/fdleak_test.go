@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build (linux && !android) || (darwin && !ios)
+//go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
 // Regression tests for the PTY-master descriptor leak into later
 // sessions: a pty-master dup made without FD_CLOEXEC shows up in a
@@ -268,7 +268,7 @@ func ambientFds(t *testing.T) map[int]bool {
 // with the live pty's master. A beyond-set fd that was already open in
 // the test process when the test started is runner-inherited ambient
 // state and is reported, not failed; a beyond-set fd acquired since,
-// or any fd targeting the live pty's master or slave, fails.
+// or any fd targeting the live PTY master or PTY child endpoint, fails.
 func assertSessionFdsIsolated(
 	t *testing.T,
 	dump sessionFdsDump,
@@ -589,9 +589,10 @@ func newDirectSessionServer(t *testing.T, handler func(c *conn, s gliderssh.Sess
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(sc.closeFwdMonitor)
+	t.Cleanup(sc.closeConnMonitor)
 	sc.insecureSkipTailscaleAuth = true
 	sc.localUser = um
+	sc.mappedLocalUser = um.Username
 	for _, g := range testGroups(t) {
 		sc.userGroupIDs = append(sc.userGroupIDs, strconv.Itoa(g))
 	}

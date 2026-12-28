@@ -8,8 +8,8 @@
 // current binary. It multiplexes request IDs, dispatches unsolicited
 // exit notifications, and serializes writes.
 //
-// Dial, Listen, and ListenAgent serve the conn's forwarding paths,
-// and Exec serves the session path.
+// Dial serves the conn's Unix -L forwarding path, and Exec serves the
+// session path.
 
 package tailssh
 
@@ -25,6 +25,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"tailscale.com/hostinfo"
 )
 
 // monitorSpawnPrefix is the argv prefix following the executable path,
@@ -48,8 +50,14 @@ func spawnMonitor(exe string, uid, gid uint32, groups []uint32, localUser string
 		"--local-user="+localUser,
 		"--rpc-fd=3",
 	)
-	// The monitor is its own session leader.
-	cmd, parentConn, err := spawnRPCChild("ssh-monitor", exe, argv, os.Environ(), &syscall.SysProcAttr{Setsid: true})
+	// The monitor is its own session leader. It is a tailscaled
+	// re-exec, not a service instance. Give it the daemon's environment
+	// without systemd service variables, plus Go runtime settings from
+	// sshHelperRuntimeEnv. handleExec passes an explicit environment
+	// to child processes, so monitor settings do not reach sessions.
+	// See [hostinfo.EnvironWithoutSystemdServiceVars].
+	cmd, parentConn, err := spawnRPCChild("ssh-monitor", exe, argv,
+		sshHelperRuntimeEnv(hostinfo.EnvironWithoutSystemdServiceVars(nil)), &syscall.SysProcAttr{Setsid: true})
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +91,7 @@ type monitorClient struct {
 	// writeMu serializes writeFrame, so the client has one logical
 	// writer.
 	writeMu sync.Mutex
+	closeMu sync.Mutex // serializes Close
 
 	mu      sync.Mutex // guards the fields below
 	nextID  int64
@@ -109,13 +118,10 @@ func (mc *monitorClient) readLoop() {
 		if err != nil {
 			return
 		}
-		// Acknowledge receipt of any relayed descriptors so the monitor
-		// releases its hold on its copies. The recvmsg in readFrame is
-		// what transfers ownership; see the monitor_rpc.go header for
-		// the darwin kernel behavior the acknowledgment covers. A write
-		// failure means the channel is going away; the monitor's
-		// teardown closes its parked copies either way.
-		if len(fds) > 0 {
+		// Acknowledge relayed descriptors when scmRightsNeedsFdAck is
+		// true so the monitor releases its parked copies. On Linux, the
+		// monitor closes its copies immediately after writeFrame.
+		if scmRightsNeedsFdAck && len(fds) > 0 {
 			mc.writeMu.Lock()
 			_ = mc.rpc.writeFrame(rpcFdAckReq(f.ID))
 			mc.writeMu.Unlock()
@@ -311,90 +317,84 @@ func (mc *monitorClient) Signal(ctx context.Context, child monitorProcess, sig s
 	return err
 }
 
-// Dial dials a unix socket through a one-shot child running with the
-// connection's bound identity and returns the connected socket.
-// The returned socket is acknowledged to the monitor on receipt, which
-// releases the monitor's held copy; see the monitor_rpc.go header.
-func (mc *monitorClient) Dial(ctx context.Context, addr string) (*net.UnixConn, error) {
-	_, fds, err := mc.call(ctx, rpcDialReq(0, addr))
+// Terminate sends SIGHUP to child's group and schedules SIGKILL after grace.
+// Escalation continues after leader exit or graceful close.
+func (mc *monitorClient) Terminate(ctx context.Context, child monitorProcess, grace time.Duration) error {
+	r, _, err := mc.call(ctx, rpcTerminateReq(child, grace))
+	if err != nil && r.Op == "" {
+		// Require connection-wide termination if the request was not acknowledged.
+		mc.c.Close()
+	}
+	return err
+}
+
+// KillAll requires teardown to terminate all session children.
+// Call it before [monitorClient.Close] when access is revoked.
+func (mc *monitorClient) KillAll(ctx context.Context) error {
+	_, _, err := mc.call(ctx, rpcKillAllReq(0))
+	if err != nil {
+		// Require connection-wide termination if revocation was not acknowledged.
+		mc.c.Close()
+	}
+	return err
+}
+
+// Dial dials a unix socket through a relay child running with the
+// connection's bound identity. The returned data socket and lifetime pipe
+// are acknowledged to the monitor on receipt, releasing its held copies.
+// See the monitor_rpc.go header.
+func (mc *monitorClient) Dial(ctx context.Context, addr string) (*monitorDialConn, error) {
+	_, fds, err := mc.call(ctx, rpcDialReq(0, "unix", addr))
 	if err != nil {
 		return nil, err
 	}
-	if len(fds) != 1 {
+	if len(fds) != 2 {
 		closeFds(fds)
-		return nil, fmt.Errorf("ssh-monitor: dial reply carried %d fds, want 1", len(fds))
+		return nil, fmt.Errorf("ssh-monitor: dial reply carried %d fds, want 2", len(fds))
 	}
-	return wrapUnixConn(fds[0]) // consumes the descriptor
-}
-
-// Listen asks the monitor for a listener bound with the connection's
-// bound identity; see fwdchild.go for the umask-at-bind construction
-// and the optional if-owned pre-unlink. Closing the returned listener
-// does not unlink a unix socket file; a later bind with unlink-if-owned
-// removes stale socket files.
-func (mc *monitorClient) Listen(ctx context.Context, network, addr string, unlink bool) (net.Listener, error) {
-	r, fds, err := mc.call(ctx, rpcListenReq(0, network, addr, unlink, false))
+	lifetime := os.NewFile(uintptr(fds[1]), "ssh-fwd-lifetime")
+	uc, err := wrapUnixConn(fds[0]) // consumes the descriptor
 	if err != nil {
+		lifetime.Close()
 		return nil, err
 	}
-	if len(fds) != 1 {
-		closeFds(fds)
-		return nil, fmt.Errorf("ssh-monitor: listen reply carried %d fds, want 1", len(fds))
-	}
-	return wrapListenerFD(fds[0], r.Path)
+	return &monitorDialConn{UnixConn: uc, lifetime: lifetime}, nil
 }
 
-// ListenAgent asks the monitor for the agent-forwarding socket: a
-// user-owned 0700 temp dir and, inside it, a 0600 socket at
-// listener.sock, created by the bound-identity child. It returns the
-// listener and the socket path. Removing the containing directory is
-// the caller's job.
-func (mc *monitorClient) ListenAgent(ctx context.Context) (ln net.Listener, path string, err error) {
-	r, fds, err := mc.call(ctx, rpcListenReq(0, "", "", false, true))
-	if err != nil {
-		return nil, "", err
-	}
-	if r.Path == "" {
-		closeFds(fds)
-		return nil, "", errors.New("ssh-monitor: agent listen reply carried no path")
-	}
-	if len(fds) != 1 {
-		closeFds(fds)
-		return nil, "", fmt.Errorf("ssh-monitor: agent listen reply carried %d fds, want 1", len(fds))
-	}
-	ln, err = wrapListenerFD(fds[0], r.Path)
-	if err != nil {
-		return nil, "", err
-	}
-	return ln, r.Path, nil
+// monitorDialConn preserves UnixConn's half-close methods, but a full Close
+// also ends the relay even if the service remains open and silent. Discarding
+// an unclaimed RPC reply closes the lifetime fd too, without needing a wrapper.
+type monitorDialConn struct {
+	*net.UnixConn
+	lifetime *os.File
 }
 
-// wrapListenerFD wraps a raw listener descriptor in a net.Listener. fd is
-// consumed. net.FileListener dups it into the returned listener with
-// close-on-exec set, and the original is closed here exactly once.
-func wrapListenerFD(fd int, name string) (net.Listener, error) {
-	f := os.NewFile(uintptr(fd), name)
-	ln, err := net.FileListener(f)
-	f.Close() // exactly-once close of the raw descriptor. The dup in ln is unaffected
-	if err != nil {
-		return nil, err
-	}
-	return ln, nil
+func (c *monitorDialConn) Close() error {
+	err := c.UnixConn.Close()
+	c.lifetime.Close()
+	return err
 }
 
-// Close tears the connection down by closing the RPC channel, which
-// triggers the monitor's teardown. Close waits for the monitor to
-// exit. A wedged monitor is killed after the forwarding-op deadline,
-// both teardown reap sweeps, and a margin for scheduling and child reap.
+// Close requests graceful teardown and waits for the monitor to exit.
+// RPC loss without a graceful close request terminates all children.
+// A monitor that exceeds the shutdown timeout is killed.
 func (mc *monitorClient) Close() error {
+	mc.closeMu.Lock()
+	defer mc.closeMu.Unlock()
 	mc.mu.Lock()
 	if mc.closed {
 		mc.mu.Unlock()
 		return nil
 	}
-	mc.closed = true
 	mc.mu.Unlock()
 
+	ctx, cancel := context.WithTimeout(context.Background(), monFwdOpDeadline)
+	// RPC loss without this request requires connection-wide termination.
+	_, _, _ = mc.call(ctx, rpcFrame{Op: opClose})
+	cancel()
+	mc.mu.Lock()
+	mc.closed = true
+	mc.mu.Unlock()
 	mc.c.Close()
 	<-mc.done
 	waitErr := make(chan error, 1)

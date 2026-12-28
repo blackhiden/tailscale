@@ -10,7 +10,6 @@ import (
 	"errors"
 	"expvar"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"net/netip"
@@ -54,6 +53,7 @@ import (
 	"tailscale.com/types/nettype"
 	"tailscale.com/types/views"
 	"tailscale.com/util/clientmetric"
+	"tailscale.com/util/pipetcp"
 	"tailscale.com/util/set"
 	"tailscale.com/util/usermetric"
 	"tailscale.com/version"
@@ -138,6 +138,20 @@ var netstackKeepaliveIdle = envknob.RegisterDuration("TS_NETSTACK_KEEPALIVE_IDLE
 // netstackKeepaliveIdle; setting one without the other leaves the unset knob
 // at the netstack default. Value is a Go duration, e.g. "15s".
 var netstackKeepaliveInterval = envknob.RegisterDuration("TS_NETSTACK_KEEPALIVE_INTERVAL")
+
+// netstackEnableRACK overrides whether netstack's TCP uses RACK-TLP loss
+// detection (RFC 8985). RACK remains enabled by default; only explicitly
+// setting TS_NETSTACK_ENABLE_RACK=false disables it. When false, TCP falls
+// back to RFC 6675 SACK loss recovery, as netstack did from 1.82 through 1.102.
+//
+// Why: until go.mod has google/gvisor#15432 and google/gvisor#16081, RACK's
+// loss marks do not reduce the SACK recovery pipe, and after an RTO, RACK
+// starts fast recovery for the same flight with a cwnd of 5. After a burst
+// loss the sender can then retransmit about two segments per RTO for seconds
+// to tens of seconds (tailscale/tailscale#21946). RACK off is in turn slower
+// on paths that reorder packets (tailscale/tailscale#20893), so unset keeps
+// gVisor's default.
+var netstackEnableRACK = envknob.RegisterOptBool("TS_NETSTACK_ENABLE_RACK")
 
 var (
 	serviceIP   = tsaddr.TailscaleServiceIP()
@@ -395,6 +409,18 @@ func Create(logf logger.Logf, tundev *tstun.Wrapper, e wgengine.Engine, mc *magi
 	if tcpipErr != nil {
 		return nil, fmt.Errorf("could not set cubic congestion control: %v", tcpipErr)
 	}
+
+	// Disable RACK by default (again), the conditions under which it performs
+	// poorly are too common still. See google/gvisor#16670, #21946, #18714.
+	recovery := tcpip.TCPRecovery(0)
+	if rack, ok := netstackEnableRACK().Get(); ok && rack {
+		recovery = tcpip.TCPRACKLossDetection
+	}
+	tcpipErr = ns.ipstack.SetTransportProtocolOption(tcp.ProtocolNumber, &recovery)
+	if tcpipErr != nil {
+		return nil, fmt.Errorf("could not set TCP loss recovery: %v", tcpipErr)
+	}
+
 	err := setTCPBufSizes(ns.ipstack)
 	if err != nil {
 		return nil, err
@@ -899,7 +925,7 @@ func (ns *Impl) handleLocalPackets(p *packet.Parsed, t *tstun.Wrapper, gro *gro.
 			return filter.Accept, gro
 		}
 		if p.IPProto != ipproto.TCP {
-			// We currenly only support VIP services over TCP. If service is in Tun mode,
+			// We currently only support VIP services over TCP. If service is in Tun mode,
 			// it's up to the service host to set up local packet handling which shouldn't
 			// arrive here.
 			return filter.DropSilently, gro
@@ -1830,6 +1856,21 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 		dialFunc = ns.forwardDialFunc
 	} else {
 		var stdDialer net.Dialer
+		if ip := dialAddr.Addr().Unmap(); isLocal && ip.IsLoopback() {
+			// Bind an exclusive ephemeral port on the loopback IP before
+			// connect so concurrent dials to different local destination
+			// ports cannot reuse the same local IP:port and collide in
+			// ProxyMapper.
+			//
+			// A port bound this way stays reserved through TIME_WAIT. That
+			// reservation is correctness-relevant because it minimizes the
+			// chance that a delayed WhoIs lookup for a closed connection
+			// matches a reused port from another peer. It also limits a node
+			// to about 28,000 forwarded loopback connections per minute with
+			// the default Linux ephemeral port range before dials fail with
+			// EADDRINUSE.
+			stdDialer.LocalAddr = net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 0))
+		}
 		dialFunc = stdDialer.DialContext
 	}
 
@@ -1840,17 +1881,16 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 		ns.logf("netstack: could not connect to local backend server at %s: %v", dialAddr.String(), err)
 		return
 	}
-	defer backend.Close()
-
-	backendLocalAddr := backend.LocalAddr().(*net.TCPAddr)
-	backendLocalIPPort := netaddr.Unmap(backendLocalAddr.AddrPort())
 	if isLocal {
-		if err := ns.pm.RegisterIPPortIdentity("tcp", backendLocalIPPort, clientRemoteIP); err != nil {
-			ns.logf("netstack: could not register TCP mapping %s: %v", backendLocalIPPort, err)
+		wrapped, err := ns.pm.RegisterConn("tcp", backend, clientRemoteIP)
+		if err != nil {
+			backend.Close()
+			ns.logf("netstack: could not register TCP mapping %s: %v", backend.LocalAddr(), err)
 			return
 		}
-		defer ns.pm.UnregisterIPPortIdentity("tcp", backendLocalIPPort)
+		backend = wrapped
 	}
+	defer backend.Close()
 
 	// If we get here, either the getClient call below will succeed and
 	// return something we can Close, or it will fail and will properly
@@ -1865,46 +1905,16 @@ func (ns *Impl) forwardTCP(getClient func(...tcpip.SettableSocketOption) *gonet.
 	}
 	defer client.Close()
 
+	// [pipetcp.Pipe] requires its destination to support TCP half-closing.
 	// As of 2025-07-03, backend is always either a net.TCPConn
 	// from stdDialer.DialContext (which has the requisite functions),
 	// or nil from hangDialer in tests (in which case we would have
-	// errored out by now), so this conversion should always succeed.
-	backendHalfCloser, backendIsHalfCloser := backend.(nettype.HalfCloser)
-	connClosed := make(chan error, 2)
-	// Each direction half-closes its destination once the source is done,
-	// so the destination's peer sees EOF while the other direction keeps
-	// flowing. Neither direction shuts down its source's read side: that
-	// has no effect on the wire, and once the source has returned EOF,
-	// macOS (and Linux, if the socket is fully closed by then) rejects the
-	// shutdown with ENOTCONN, which used to be logged for every connection.
-	go func() {
-		_, err := io.Copy(backend, client)
-		if err != nil {
-			err = fmt.Errorf("client -> backend: %w", err)
-		}
-		connClosed <- err
-		if backendIsHalfCloser {
-			if err := backendHalfCloser.CloseWrite(); err != nil {
-				ns.logf("client -> backend close connection: %v", err)
-			}
-		}
-	}()
-	go func() {
-		_, err := io.Copy(client, backend)
-		if err != nil {
-			err = fmt.Errorf("backend -> client: %w", err)
-		}
-		connClosed <- err
-		if err := client.CloseWrite(); err != nil {
-			ns.logf("backend -> client close connection: %v", err)
-		}
-	}()
-	// Wait for both ends of the connection to close.
-	for range 2 {
-		err = <-connClosed
-		if err != nil {
-			ns.logf("proxy connection closed with error: %v", err)
-		}
+	// errored out by now), so if we get here, backend should support
+	// half-closing.
+	// client is a [*gonet.TCPConn], which supports half-closing.
+	err = pipetcp.Pipe(backend, client)
+	if err != nil {
+		ns.logf("proxy connection closed with error: %v", err)
 	}
 	ns.logf("[v2] netstack: forwarder connection to %s closed", dialAddrStr)
 	return
