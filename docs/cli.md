@@ -345,10 +345,15 @@ tailscale login --qr --qr-format=ascii
 
 The `--qr-format` flag controls the terminal QR code display:
 
-- `auto`: Automatically detect best format (default)
-- `ascii`: ASCII-only characters (most compatible)
-- `large`: Large blocks (best readability)
-- `small`: Compact display
+- `auto`: Automatically detect the best format for the terminal (default)
+- `ascii`: ASCII-only `#` and space characters (fallback for legacy terminals)
+- `large`: Doubled full-block characters (`██`), one QR row per line
+- `small`: Half-block characters (`▀`, `▄`, `█`) with ANSI black-on-white
+  colors, two QR rows per line (most compact; best overall)
+
+`auto` selects `small` for UTF-8 terminals, falls back to `large` when only the
+full-block character is available (for example, a raw Linux console), and falls
+back to `ascii` when Unicode block characters are unavailable.
 
 ### Troubleshooting
 

@@ -15,10 +15,7 @@ fi
 
 # --- Step 1: Choose Environment ---
 # --- Step 2: Execute based on choice ---
-APP_COMMIT="$(git rev-parse --short HEAD)"
-APP_COMMIT_LONG=$(git rev-parse HEAD)
 APP_VERSION="$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")"
-APP_VERSION_LONG="$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")-${APP_COMMIT}"
 BASE_NAME="ghcr.io/blackhiden/tailscale"
 echo -n "Enter you version: "
 read -r VERSION
@@ -28,7 +25,9 @@ fi
 
 echo "--- Building from Source and Running ---"
 # Get Version Information
+ARCHITECTURE=$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')
 IMAGE_NAME="${BASE_NAME}:${APP_VERSION}"
+APP_COMMIT="$(git rev-parse --short HEAD)"
 BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 echo "Building with the following info:"
@@ -54,4 +53,3 @@ docker push "${BASE_NAME}:latest"
 echo "Starting the services..."
 echo "Build complete. Services are starting."
 echo "Run 'docker compose logs -f' to see the logs."
-

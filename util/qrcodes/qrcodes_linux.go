@@ -33,9 +33,7 @@ func detectFormat(w io.Writer, inverse bool) (format Format, _ error) {
 	if err != nil {
 		return FormatASCII, fmt.Errorf("QR: %w", err)
 	}
-	const utf8 = ".UTF-8"
-	if !strings.HasSuffix(locale["LC_CTYPE"], utf8) &&
-		!strings.HasSuffix(locale["LANG"], utf8) {
+	if !isUTF8Locale(locale) {
 		return FormatASCII, nil
 	}
 
@@ -83,9 +81,23 @@ func detectFormat(w io.Writer, inverse bool) (format Format, _ error) {
 	return format, nil
 }
 
+// isUTF8Locale reports whether the effective locale uses UTF-8. It prefers
+// LC_ALL, then LC_CTYPE, then LANG, and accepts common spellings such as
+// "en_US.UTF-8", "en_US.utf8", and "C.UTF-8".
+func isUTF8Locale(locale map[string]string) bool {
+	for _, key := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		if v := locale[key]; v != "" {
+			v = strings.ToLower(v)
+			return strings.HasSuffix(v, ".utf-8") || strings.HasSuffix(v, ".utf8")
+		}
+	}
+	return false
+}
+
 func locale() (map[string]string, error) {
 	locale := map[string]string{
 		"LANG":     os.Getenv("LANG"),
+		"LC_ALL":   os.Getenv("LC_ALL"),
 		"LC_CTYPE": os.Getenv("LC_CTYPE"),
 	}
 
