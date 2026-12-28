@@ -353,7 +353,9 @@ The `--qr-format` flag controls the terminal QR code display:
 
 `auto` selects `small` for UTF-8 terminals, falls back to `large` when only the
 full-block character is available (for example, a raw Linux console), and falls
-back to `ascii` when Unicode block characters are unavailable.
+back to `ascii` when Unicode block characters are unavailable. If no locale is
+configured (common in minimal containers), `auto` assumes UTF-8 and selects
+`small`; explicit `C`/`POSIX` locales still select `ascii`.
 
 ### Troubleshooting
 

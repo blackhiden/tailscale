@@ -244,8 +244,8 @@ Improve terminal QR code rendering for `tailscale up --qr` and
 - A doubled full-block fallback is available for terminals or fonts without
   half-block glyphs.
 - ASCII (`#`/spaces) remains the fallback for legacy or locked-down terminals.
-- Automatic format detection no longer mis-detects common UTF-8 locales and
-  falls back to `#` unnecessarily.
+- Automatic format detection no longer mis-detects common UTF-8 locales,
+  unset/minimal-container locales, or falls back to `#` unnecessarily.
 
 **Implemented Functionality:**
 
@@ -265,10 +265,13 @@ Improve terminal QR code rendering for `tailscale up --qr` and
   polarity).
 - Linux `auto` locale detection (`isUTF8Locale`) honors
   `LC_ALL` → `LC_CTYPE` → `LANG` precedence, accepts `.UTF-8` and `.utf8`
-  case-insensitively, and `locale()` now captures `LC_ALL`.
+  case-insensitively, captures `LC_ALL`, and treats an entirely unset locale
+  (common in minimal container images such as Alpine without `locale(1)`) as
+  UTF-8 so `auto` selects `small` instead of falling back to `ascii`.
 - Existing behavior preserved: `auto` on a Linux console without half-block
-  glyphs selects `large`; non-UTF-8 locales select `ascii`; unknown formats
-  return an error; `EncodePNG` and `ts_omit_qrcodes` builds are unchanged.
+  glyphs selects `large`; explicit non-UTF-8 (`C`/`POSIX` or other) locales
+  select `ascii`; unknown formats return an error; `EncodePNG` and
+  `ts_omit_qrcodes` builds are unchanged.
 
 **Source Files:**
 
@@ -276,9 +279,9 @@ Improve terminal QR code rendering for `tailscale up --qr` and
 |---|---|
 | `util/qrcodes/qrcodes.go` | Modified: `Fprintln` polarity, `ansiBlackOnWhite`/`ansiReset` constants, `colorizeHalfBlocks`, `FormatSmall` ANSI wrapping |
 | `util/qrcodes/format.go` | Modified: `FormatSmall` documentation |
-| `util/qrcodes/qrcodes_linux.go` | Modified: `isUTF8Locale`, `locale()` captures `LC_ALL`, UTF-8 locale detection |
+| `util/qrcodes/qrcodes_linux.go` | Modified: `isUTF8Locale`, `locale()` captures `LC_ALL`, UTF-8 locale detection, unset-locale assumes UTF-8 |
 | `util/qrcodes/qrcodes_test.go` | New: format rendering, polarity, unknown format, PNG tests |
-| `util/qrcodes/qrcodes_linux_test.go` | New: UTF-8 locale detection tests |
+| `util/qrcodes/qrcodes_linux_test.go` | New: UTF-8 locale detection and unset-locale tests |
 | `docs/cli.md` | Modified: "QR Format Options" section documents `auto`/`ascii`/`large`/`small` |
 | `CHANGELOG.md` | Modified: Unreleased feature and technical detail entries |
 
@@ -319,9 +322,11 @@ Related docs/notes: `session.md` (gitignored working notes).
   modules as `##` and no ANSI escapes.
 - All text formats must render the quiet zone as blank/light and dark modules as
   blocks/hashes (`inverse = true`); inverted polarity must not be reintroduced.
-- `FormatAuto` selection must keep: UTF-8 locale → `small`; Linux console where
-  half-block glyphs are unavailable but full-block is available → `large`;
-  non-Unicode/no-block environment → `ascii`.
+- `FormatAuto` selection must keep: UTF-8 locale → `small`; unset locale (no
+  `LC_ALL`/`LC_CTYPE`/`LANG` configured, e.g. minimal containers) → `small`;
+  Linux console where half-block glyphs are unavailable but full-block is
+  available → `large`; explicit non-UTF-8 (`C`/`POSIX`) or no-block
+  environment → `ascii`.
 - `--qr-format` remains optional and defaults to `auto`; `--qr` continues to
   print the QR to `Stderr`.
 - `FormatSmall` emits ANSI escapes unconditionally (including to non-TTY
@@ -333,8 +338,9 @@ Related docs/notes: `session.md` (gitignored working notes).
 
 - Preserve the symbols and behavior in `util/qrcodes/qrcodes.go`,
   `util/qrcodes/format.go`, and `util/qrcodes/qrcodes_linux.go`: ANSI constants,
-  `colorizeHalfBlocks`, `isUTF8Locale`, locale map handling, `inverse = true`,
-  and all three format renderers.
+  `colorizeHalfBlocks`, `isUTF8Locale`, locale map handling (including treating
+  an entirely unset locale as UTF-8), `inverse = true`, and all three format
+  renderers.
 - Preserve both test files and their expectations; do not delete tests that pin
   format polarity, glyph sets, ANSI wrapping, or locale precedence.
 - Preserve the CLI integration (`cmd/tailscale/cli/up.go`) and flag surface
@@ -426,8 +432,12 @@ Relevant tests added in this session:
   ANSI, polarity, and allowed glyphs.
 - `TestFprintlnUnknownFormat` — verifies error for unknown format and no output.
 - `TestEncodePNG` — verifies PNG output still has the PNG signature.
-- `TestIsUTF8Locale` — verifies `.UTF-8`/`.utf8`/`C.UTF-8` acceptance and
-  `LC_ALL` → `LC_CTYPE` → `LANG` precedence.
+- `TestIsUTF8Locale` — verifies `.UTF-8`/`.utf8`/`C.UTF-8` acceptance,
+  `LC_ALL` → `LC_CTYPE` → `LANG` precedence, and that an empty/unset locale
+  assumes UTF-8.
+- `TestLocaleUnsetAssumesUTF8` — verifies `locale()` + `isUTF8Locale()` treat
+  cleared `LANG`/`LC_ALL`/`LC_CTYPE` as UTF-8 (container/minimal-environment
+  regression test).
 
 **Change History:**
 
@@ -435,5 +445,12 @@ Relevant tests added in this session:
   doubled full-block `large` format, ASCII `#` fallback, canonical polarity
   (`inverse = true`), improved UTF-8 locale detection, added tests, updated
   `docs/cli.md` and `CHANGELOG.md`.
+- 2026-12-29 — Fixed `auto` still falling back to `ascii` (`#`) in minimal
+  environments where all locale variables are unset and `locale(1)` is absent
+  (e.g. Alpine container images): `isUTF8Locale` now assumes UTF-8 when no
+  locale is configured, and `locale()` skips running `locale(1)` in that case.
+  Added `TestLocaleUnsetAssumesUTF8` and updated locale tests/docs/changelog.
+  Verified inside `tailscale-local:dev` container that `auto` now emits ANSI
+  half-blocks (19 ANSI lines, 0 `#`), while explicit `LANG=C` still emits `#`.
 
 

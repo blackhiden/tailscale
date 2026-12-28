@@ -84,6 +84,10 @@ func detectFormat(w io.Writer, inverse bool) (format Format, _ error) {
 // isUTF8Locale reports whether the effective locale uses UTF-8. It prefers
 // LC_ALL, then LC_CTYPE, then LANG, and accepts common spellings such as
 // "en_US.UTF-8", "en_US.utf8", and "C.UTF-8".
+//
+// If no locale is configured (common in minimal container images), assume
+// UTF-8: almost every terminal supports it, and raw Linux console checks for
+// Unicode support happen separately in detectFormat.
 func isUTF8Locale(locale map[string]string) bool {
 	for _, key := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
 		if v := locale[key]; v != "" {
@@ -91,7 +95,7 @@ func isUTF8Locale(locale map[string]string) bool {
 			return strings.HasSuffix(v, ".utf-8") || strings.HasSuffix(v, ".utf8")
 		}
 	}
-	return false
+	return true
 }
 
 func locale() (map[string]string, error) {
@@ -99,6 +103,12 @@ func locale() (map[string]string, error) {
 		"LANG":     os.Getenv("LANG"),
 		"LC_ALL":   os.Getenv("LC_ALL"),
 		"LC_CTYPE": os.Getenv("LC_CTYPE"),
+	}
+	if locale["LANG"] == "" && locale["LC_ALL"] == "" && locale["LC_CTYPE"] == "" {
+		// No locale is configured. Report it as unset rather than running
+		// locale(1), which would only report the default POSIX locale; that is
+		// not evidence that the terminal cannot display UTF-8.
+		return locale, nil
 	}
 
 	cmd := exec.Command("locale")

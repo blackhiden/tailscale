@@ -59,9 +59,14 @@ func TestIsUTF8Locale(t *testing.T) {
 			want:   false,
 		},
 		{
-			name:   "empty locale",
+			name:   "empty locale assumes UTF-8",
 			locale: map[string]string{},
-			want:   false,
+			want:   true,
+		},
+		{
+			name:   "unset locale assumes UTF-8",
+			locale: map[string]string{"LANG": "", "LC_ALL": "", "LC_CTYPE": ""},
+			want:   true,
 		},
 	}
 	for _, tt := range tests {
@@ -70,5 +75,19 @@ func TestIsUTF8Locale(t *testing.T) {
 				t.Errorf("isUTF8Locale(%v) = %v, want %v", tt.locale, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestLocaleUnsetAssumesUTF8(t *testing.T) {
+	t.Setenv("LANG", "")
+	t.Setenv("LC_ALL", "")
+	t.Setenv("LC_CTYPE", "")
+
+	loc, err := locale()
+	if err != nil {
+		t.Fatalf("locale(): %v", err)
+	}
+	if !isUTF8Locale(loc) {
+		t.Errorf("isUTF8Locale(%v) = false, want true when no locale is configured", loc)
 	}
 }
