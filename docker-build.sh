@@ -15,7 +15,10 @@ fi
 
 # --- Step 1: Choose Environment ---
 # --- Step 2: Execute based on choice ---
+APP_COMMIT="$(git rev-parse --short HEAD)"
+APP_COMMIT_LONG=$(git rev-parse HEAD)
 APP_VERSION="$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")"
+APP_VERSION_LONG="$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")-${APP_COMMIT}"
 BASE_NAME="ghcr.io/blackhiden/tailscale"
 echo -n "Enter you version: "
 read -r VERSION
