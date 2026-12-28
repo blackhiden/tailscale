@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Bug Fixes
 
-- **Docker image runs `tailscaled` by default**: The image previously inherited `CMD ["/bin/sh"]` from the `alpine` base, so `docker run` opened (and immediately exited) a shell instead of running the Tailscale client. The final stage now sets `ENTRYPOINT ["/usr/local/bin/tailscaled"]`; use `docker run --entrypoint tailscale <image> status` to run the CLI.
+- **Docker image runs the Tailscale client like the official image**: The final stage inherited `CMD ["/bin/sh"]` from the `alpine` base, so `docker run` opened (and immediately exited) a shell instead of running the client. It now sets `ENTRYPOINT ["/usr/local/bin/containerboot"]`, the same entrypoint `build_docker.sh`/mkctr gives the official `tailscale/tailscale` image, so `TS_STATE_DIR`, `TS_EXTRA_ARGS` (e.g. `--login-server=... --accept-dns=true --qr`), `TS_AUTHKEY`, `TS_USERSPACE`, … work as documented upstream. Use `docker run --entrypoint tailscale <image> ...` to run the CLI directly.
 - **Docker image iptables unusable**: The final stage relinked `/usr/sbin/iptables` and `/usr/sbin/ip6tables` to the legacy binaries, but the `iptables-legacy` package was never installed, leaving dangling symlinks (`executable file not found`, tailscaled fell back to nftables). The package is now installed, matching `Dockerfile.base`.
 
 ### Technical Details

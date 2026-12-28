@@ -23,21 +23,23 @@
 #
 #     $ docker build -t tailscale/tailscale .
 #
-# The image runs the tailscaled daemon by default (see ENTRYPOINT below).
+# The image runs containerboot by default (see ENTRYPOINT below), which starts
+# tailscaled and configures the node from the TS_* environment variables, just
+# like the official tailscale/tailscale image built by build_docker.sh.
 #
-# To run the tailscaled agent:
+# To run the Tailscale client:
 #
-#     $ docker run -d --name=tailscaled -v /var/lib:/var/lib -v /dev/net/tun:/dev/net/tun --network=host --privileged tailscale/tailscale
+#     $ docker run -d --name=tailscaled -v /var/lib:/var/lib -v /dev/net/tun:/dev/net/tun --network=host \
+#         --cap-add=NET_ADMIN --cap-add=NET_RAW \
+#         -e TS_STATE_DIR=/var/lib/tailscale \
+#         -e TS_EXTRA_ARGS="--login-server=https://headscale.example.com --accept-dns=true --qr" \
+#         tailscale/tailscale
 #
-# To then log in:
+# To see status (containerboot's default socket is /tmp/tailscaled.sock):
 #
-#     $ docker exec tailscaled tailscale up
+#     $ docker exec tailscaled tailscale --socket=/tmp/tailscaled.sock status
 #
-# To see status:
-#
-#     $ docker exec tailscaled tailscale status
-#
-# To run the tailscale CLI instead of the daemon:
+# To run the tailscale CLI instead of containerboot:
 #
 #     $ docker run --rm --entrypoint tailscale tailscale/tailscale status
 
@@ -123,6 +125,8 @@ COPY --from=build-env /go/bin/* /usr/local/bin/
 # using build_docker.sh which sets an entrypoint for the image.
 RUN mkdir /tailscale && ln -s /usr/local/bin/containerboot /tailscale/run.sh
 
-# Run the tailscaled daemon by default, so the image works without an explicit
-# command. Use `docker run --entrypoint tailscale ...` to run the CLI instead.
-ENTRYPOINT ["/usr/local/bin/tailscaled"]
+# Run containerboot by default, matching the official tailscale/tailscale image
+# built by build_docker.sh: it starts tailscaled and runs 'tailscale up' using
+# the TS_STATE_DIR, TS_EXTRA_ARGS, TS_AUTHKEY, TS_USERSPACE, ... env vars.
+# Use `docker run --entrypoint tailscale ...` to run the CLI instead.
+ENTRYPOINT ["/usr/local/bin/containerboot"]
