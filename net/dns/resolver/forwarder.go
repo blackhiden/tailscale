@@ -108,11 +108,9 @@ const (
 	udpRaceTimeout = 2 * time.Second
 )
 
-// tcpQueryTimeout is the timeout for a DNS query performed over TCP.
+// defaultTCPQueryTimeout is the default timeout for a DNS query performed over TCP.
 // It matches the default 5sec timeout of the 'dig' utility.
-//
-// It's a var only so tests can shorten it.
-var tcpQueryTimeout = 5 * time.Second
+const defaultTCPQueryTimeout = 5 * time.Second
 
 // rcodeHoldGrace is how long forwardWithDestChan holds an upstream REFUSED or
 // SERVFAIL after every resolver has started, in case a healthier one answers.
@@ -227,13 +225,19 @@ func getEDNSBufferSize(packet []byte) (uint16, bool) {
 	return requestedSize, opt != nil
 }
 
-// checkResponseSizeAndSetTC sets the TC (truncated) flag in the DNS header when
-// the response exceeds the maximum UDP size. If no EDNS OPT record is present
-// in the request, it sets the TC flag when the response is bigger than 512 bytes
-// per RFC 1035. If an EDNS OPT record is present, it sets the TC flag when the
-// response is bigger than the EDNS buffer size. The response buffer is not
-// truncated; only the TC flag is set. Returns the response unchanged except for
-// the TC flag being set if needed.
+// checkResponseSizeAndSetTC makes sure a response to a UDP query fits into the
+// requestor's UDP payload size. If no EDNS OPT record is present in the
+// request, the limit is 512 bytes per RFC 1035, section 4.2.1. If an EDNS OPT
+// record is present, the limit is the advertised payload size, where values
+// lower than 512 are treated as 512 per RFC 6891, section 6.2.3.
+//
+// Responses that fit are returned unchanged. Responses that exceed the limit
+// are replaced by a minimal truncated response (see [truncateResponse]): the
+// header with the TC flag set, the question section and, if the request
+// carried EDNS, the response's OPT record. Setting only the TC flag while
+// still sending the full, oversized message is not enough: the message no
+// longer fits the requestor's buffer, so it may be dropped, fragmented, or cut
+// in the middle of a record by an intermediate stub resolver.
 func checkResponseSizeAndSetTC(response []byte, request []byte, family string, logf logger.Logf) []byte {
 	const defaultUDPSize = 512 // default maximum UDP DNS packet size per RFC 1035
 
@@ -242,32 +246,137 @@ func checkResponseSizeAndSetTC(response []byte, request []byte, family string, l
 		return response
 	}
 
-	// Check if TC flag is already set
 	if len(response) < headerBytes {
-		return response
-	}
-	if truncatedFlagSet(response) {
-		// TC flag already set, nothing to do
 		return response
 	}
 
 	ednsSize, hasEDNS := getEDNSBufferSize(request)
 
 	// Determine maximum allowed size
-	var maxSize int
+	maxSize := defaultUDPSize
 	if hasEDNS {
-		maxSize = int(ednsSize)
-	} else {
-		// No EDNS: enforce default UDP size limit per RFC 1035
-		maxSize = defaultUDPSize
+		// RFC 6891, section 6.2.3: "Values lower than 512 MUST be
+		// treated as equal to 512."
+		maxSize = max(int(ednsSize), defaultUDPSize)
 	}
 
-	// Check if response exceeds maximum size
-	if len(response) > maxSize {
-		setTCFlag(response)
+	if len(response) <= maxSize {
+		return response
 	}
 
-	return response
+	return truncateResponse(response, hasEDNS, maxSize)
+}
+
+// truncateResponse returns a minimal response derived from response, with the
+// TC flag set: the header, the question section and, if includeOPT is true and
+// response carries one that fits into maxSize, the OPT pseudo-RR. The answer,
+// authority and other additional records are dropped.
+//
+// This matches what other resolvers do when a message does not fit (e.g.
+// Unbound when the answer RRset does not fit) and what RFC 6891, section 7
+// requires of a truncated EDNS response ("The minimal response MUST be the DNS
+// header, question section, and an OPT record. This MUST also occur when a
+// truncated response (using the DNS header's TC bit) is returned."). Clients
+// discard the rest of a truncated response anyway and retry over TCP (RFC 2181,
+// section 9), so returning partial RRsets would only add risk.
+//
+// If response cannot be parsed, only its header is returned, with the TC flag
+// set and all section counts zeroed.
+func truncateResponse(response []byte, includeOPT bool, maxSize int) []byte {
+	headerOnly := func() []byte {
+		out := make([]byte, headerBytes)
+		copy(out, response[:headerBytes])
+		setTCFlag(out)
+		// Zero QDCOUNT, ANCOUNT, NSCOUNT and ARCOUNT.
+		clear(out[4:headerBytes])
+		return out
+	}
+
+	var p dns.Parser
+	h, err := p.Start(response)
+	if err != nil {
+		return headerOnly()
+	}
+	questions, err := p.AllQuestions()
+	if err != nil {
+		return headerOnly()
+	}
+
+	var (
+		optHeader dns.ResourceHeader
+		optBody   dns.OPTResource
+		haveOPT   bool
+	)
+	if includeOPT {
+		haveOPT = findResponseOPT(&p, &optHeader, &optBody)
+	}
+
+	build := func(withOPT bool) ([]byte, error) {
+		hdr := h
+		hdr.Truncated = true
+		b := dns.NewBuilder(make([]byte, 0, maxSize), hdr)
+		if err := b.StartQuestions(); err != nil {
+			return nil, err
+		}
+		for _, q := range questions {
+			if err := b.Question(q); err != nil {
+				return nil, err
+			}
+		}
+		if withOPT {
+			if err := b.StartAdditionals(); err != nil {
+				return nil, err
+			}
+			if err := b.OPTResource(optHeader, optBody); err != nil {
+				return nil, err
+			}
+		}
+		return b.Finish()
+	}
+
+	if haveOPT {
+		if out, err := build(true); err == nil && len(out) <= maxSize {
+			return out
+		}
+	}
+	if out, err := build(false); err == nil && len(out) <= maxSize {
+		return out
+	}
+	return headerOnly()
+}
+
+// findResponseOPT skips the answer and authority sections of the message p is
+// positioned at (just after the question section) and looks for an OPT
+// pseudo-RR in the additional section. It reports whether one was found and,
+// if so, stores it in hdr and body. Parse errors (e.g. a message that was
+// already cut short) are treated as "no OPT record".
+func findResponseOPT(p *dns.Parser, hdr *dns.ResourceHeader, body *dns.OPTResource) bool {
+	if err := p.SkipAllAnswers(); err != nil {
+		return false
+	}
+	if err := p.SkipAllAuthorities(); err != nil {
+		return false
+	}
+	for {
+		h, err := p.AdditionalHeader()
+		if err != nil {
+			// Either dns.ErrSectionDone or a parse error.
+			return false
+		}
+		if h.Type != dns.TypeOPT {
+			if err := p.SkipAdditional(); err != nil {
+				return false
+			}
+			continue
+		}
+		opt, err := p.OPTResource()
+		if err != nil {
+			return false
+		}
+		*hdr = h
+		*body = opt
+		return true
+	}
 }
 
 // dnsForwarderFailing should be raised when the forwarder is unable to reach the
@@ -290,6 +399,9 @@ var dnsForwarderFailing = health.Register(&health.Warnable{
 type route struct {
 	Suffix    dnsname.FQDN
 	Resolvers []resolverAndDelay
+	// ambient marks cloud-host resolvers not configured by tailnet policy.
+	// See [forwarder.HasConfiguredRouteFor].
+	ambient bool
 }
 
 // resolverAndDelay is an upstream DNS resolver and a delay for how
@@ -313,6 +425,10 @@ type forwarder struct {
 	dialer     *tsdial.Dialer
 	health     *health.Tracker // always non-nil
 	verboseFwd bool            // if true, log all DNS forwarding
+
+	// tcpQueryTimeout is the timeout for a DNS query performed over TCP.
+	// It defaults to [defaultTCPQueryTimeout], but can be overridden by tests.
+	tcpQueryTimeout time.Duration
 
 	controlKnobs *controlknobs.Knobs // or nil
 
@@ -370,13 +486,14 @@ func newForwarder(logf logger.Logf, netMon *netmon.Monitor, linkSel ForwardLinkS
 		panic("nil netMon")
 	}
 	f := &forwarder{
-		logf:         logger.WithPrefix(logf, "forward: "),
-		netMon:       netMon,
-		linkSel:      linkSel,
-		dialer:       dialer,
-		health:       health,
-		controlKnobs: knobs,
-		verboseFwd:   verboseDNSForward(),
+		logf:            logger.WithPrefix(logf, "forward: "),
+		netMon:          netMon,
+		linkSel:         linkSel,
+		dialer:          dialer,
+		health:          health,
+		controlKnobs:    knobs,
+		verboseFwd:      verboseDNSForward(),
+		tcpQueryTimeout: defaultTCPQueryTimeout,
 	}
 	f.ctx, f.ctxCancel = context.WithCancel(context.Background())
 	return f
@@ -480,6 +597,7 @@ func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolve
 			routes = append(routes, route{
 				Suffix:    suffix,
 				Resolvers: cloudHostFallback,
+				ambient:   true,
 			})
 		} else {
 			routes = append(routes, route{
@@ -494,6 +612,7 @@ func (f *forwarder) setRoutes(routesBySuffix map[dnsname.FQDN][]*dnstype.Resolve
 			routes = append(routes, route{
 				Suffix:    "internal.",
 				Resolvers: cloudHostFallback,
+				ambient:   true,
 			})
 		}
 	}
@@ -639,7 +758,8 @@ func (f *forwarder) newDoHClientLocked(cacheKey, urlBase string, allIPs []netip.
 
 const dohType = "application/dns-message"
 
-func (f *forwarder) sendDoH(ctx context.Context, urlBase string, c *http.Client, packet []byte) ([]byte, error) {
+// sendDoH sends packet as a DoH query to urlBase using client c.
+func (f *forwarder) sendDoH(ctx context.Context, urlBase string, c *http.Client, packet []byte) (*Response, error) {
 	ctx = sockstats.WithSockStats(ctx, sockstats.LabelDNSForwarderDoH, f.logf)
 	metricDNSFwdDoH.Add(1)
 	req, err := http.NewRequestWithContext(ctx, "POST", urlBase, bytes.NewReader(packet))
@@ -669,13 +789,21 @@ func (f *forwarder) sendDoH(ctx context.Context, urlBase string, c *http.Client,
 		return nil, fmt.Errorf("unexpected response Content-Type %q", ct)
 	}
 	res, err := io.ReadAll(hres.Body)
-	if err != nil {
-		metricDNSFwdDoHErrorBody.Add(1)
-	}
+	// Check truncated flag regardless of error.
 	if truncatedFlagSet(res) {
 		metricDNSFwdTruncated.Add(1)
 	}
-	return res, err
+	if err != nil {
+		metricDNSFwdDoHErrorBody.Add(1)
+		return nil, err
+	}
+	return &Response{
+		Bs: res,
+		DoHMeta: &DoHMetadata{
+			RequestURL:     hres.Request.URL,
+			ResponseHeader: hres.Header,
+		},
+	}, nil
 }
 
 var (
@@ -690,13 +818,17 @@ var (
 // send sends packet to dst. It is best effort.
 //
 // send expects the reply to have the same txid as txidOut.
-func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret []byte, err error) {
+func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDelay) (ret *Response, err error) {
 	if f.verboseFwd {
 		id := forwarderCount.Add(1)
 		domain, typ, _ := nameFromQuery(fq.packet)
 		f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] ...", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id)
 		defer func() {
-			f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] = %v, %v", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id, len(ret), err)
+			var n int
+			if ret != nil {
+				n = len(ret.Bs)
+			}
+			f.logf("forwarder.send(%q, %d, %v, %d) from %v [%d] = %v, %v", rr.name.Addr, fq.txid, typ, len(domain), fq.src, id, n, err)
 		}()
 	}
 	if strings.HasPrefix(rr.name.Addr, "http://") {
@@ -708,7 +840,7 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 			return nil, err
 		}
 		// Check response size and set TC flag if needed (only for UDP queries)
-		res = checkResponseSizeAndSetTC(res, fq.packet, fq.family, f.logf)
+		res.Bs = checkResponseSizeAndSetTC(res.Bs, fq.packet, fq.family, f.logf)
 		return res, nil
 	}
 	if strings.HasPrefix(rr.name.Addr, "https://") {
@@ -724,7 +856,7 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 				return nil, err
 			}
 			// Check response size and set TC flag if needed (only for UDP queries)
-			res = checkResponseSizeAndSetTC(res, fq.packet, fq.family, f.logf)
+			res.Bs = checkResponseSizeAndSetTC(res.Bs, fq.packet, fq.family, f.logf)
 			return res, nil
 		}
 		metricDNSFwdErrorType.Add(1)
@@ -818,12 +950,15 @@ func (f *forwarder) send(ctx context.Context, fq *forwardQuery, rr resolverAndDe
 		case dns.RCodeServerFailure, dns.RCodeRefused:
 			return nil, rcodeResponseError{rcode, resp}
 		}
-		return resp, nil
+		// The response may have come from the TCP fallback (e.g. the
+		// UDP query timed out); make sure it fits the UDP client too.
+		resp = checkResponseSizeAndSetTC(resp, fq.packet, fq.family, f.logf)
+		return &Response{Bs: resp}, nil
 	}
 
 	// If we got a truncated UDP response, return that instead of an error.
 	if trErr, ok := errors.AsType[truncatedResponseError](err); ok {
-		return trErr.res, nil
+		return &Response{Bs: trErr.res}, nil
 	}
 	return nil, err
 }
@@ -882,10 +1017,13 @@ func (f *forwarder) sendUDP(ctx context.Context, fq *forwardQuery, rr resolverAn
 	defer fq.closeOnCtxDone.Remove(conn)
 
 	if _, err := conn.WriteToUDPAddrPort(fq.packet, ipp); err != nil {
-		metricDNSFwdUDPErrorWrite.Add(1)
 		if err := ctx.Err(); err != nil {
+			// The query is already done (e.g. another upstream answered
+			// first) and its cleanup closed conn, so this isn't an
+			// upstream write failure. Don't count it as one.
 			return nil, err
 		}
+		metricDNSFwdUDPErrorWrite.Add(1)
 		return nil, err
 	}
 	metricDNSFwdUDPWrote.Add(1)
@@ -1082,7 +1220,7 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 		tcpFam = "tcp6"
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, tcpQueryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, f.tcpQueryTimeout)
 	defer cancel()
 
 	conn, err := f.getDialerType()(ctx, tcpFam, ipp.String())
@@ -1093,7 +1231,7 @@ func (f *forwarder) sendTCP(ctx context.Context, fq *forwardQuery, rr resolverAn
 
 	// Canceling ctx can't interrupt reads blocked in the runtime, so the
 	// deadline has to go on the conn. ctx already carries
-	// min(caller's deadline, tcpQueryTimeout).
+	// min(caller's deadline, f.tcpQueryTimeout).
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := conn.SetDeadline(deadline); err != nil {
 			// Best effort. The caller's ctx still bounds the read.
@@ -1234,6 +1372,45 @@ func (f *forwarder) resolvers(domain dnsname.FQDN) []resolverAndDelay {
 	return cloudHostFallback // or nil if no fallback
 }
 
+// HasConfiguredRouteFor reports whether a configured split or global (".")
+// DNS route matches name. Ambient cloud-host fallback resolvers are
+// excluded.
+func (f *forwarder) HasConfiguredRouteFor(name dnsname.FQDN) bool {
+	f.mu.Lock()
+	routes := f.routes
+	f.mu.Unlock()
+	for _, route := range routes {
+		if route.ambient {
+			continue
+		}
+		if route.Suffix == "." || route.Suffix.Contains(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasRouteFor reports whether name matches any specific suffix route (including
+// ambient cloud suffix routes such as GCP's "internal.") or a non-ambient
+// global (".") route.
+func (f *forwarder) hasRouteFor(name dnsname.FQDN) bool {
+	f.mu.Lock()
+	routes := f.routes
+	f.mu.Unlock()
+	for _, route := range routes {
+		if route.Suffix == "." {
+			if !route.ambient {
+				return true
+			}
+			continue
+		}
+		if route.Suffix.Contains(name) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetUpstreamResolvers returns the resolvers that would be used to resolve
 // the given FQDN.
 func (f *forwarder) GetUpstreamResolvers(name dnsname.FQDN) []*dnstype.Resolver {
@@ -1312,7 +1489,18 @@ type forwardQuery struct {
 //
 // If resolvers is non-empty, it's used explicitly (notably, for exit
 // node DNS proxy queries), otherwise f.resolvers is used.
-func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, responseChan chan<- packet, resolvers ...resolverAndDelay) error {
+func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, responseChan chan<- *Response, resolvers ...resolverAndDelay) error {
+	return f.forwardWithDestChanOpts(ctx, query, responseChan, true, resolvers...)
+}
+
+// forwardWithDestChanNoHealth behaves like forwardWithDestChan without
+// updating the dnsForwarderFailing health warnable. It is used for host OS
+// resolver fallback queries that have no configured Tailscale DNS route.
+func (f *forwarder) forwardWithDestChanNoHealth(ctx context.Context, query packet, responseChan chan<- *Response, resolvers ...resolverAndDelay) error {
+	return f.forwardWithDestChanOpts(ctx, query, responseChan, false, resolvers...)
+}
+
+func (f *forwarder) forwardWithDestChanOpts(ctx context.Context, query packet, responseChan chan<- *Response, trackHealth bool, resolvers ...resolverAndDelay) error {
 	metricDNSFwd.Add(1)
 	domain, typ, err := nameFromQuery(query.bs)
 	if err != nil {
@@ -1337,7 +1525,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting to send NXDOMAIN: %w", ctx.Err())
-		case responseChan <- res:
+		case responseChan <- &Response{Bs: res.bs}:
 			return nil
 		}
 	}
@@ -1365,10 +1553,10 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 			select {
 			case <-ctx.Done():
 				return fmt.Errorf("waiting to send SERVFAIL: %w", ctx.Err())
-			case responseChan <- res:
+			case responseChan <- &Response{Bs: res.bs}:
 				return nil
 			}
-		} else {
+		} else if trackHealth {
 			f.health.SetHealthy(dnsForwarderFailing)
 		}
 	}
@@ -1394,9 +1582,9 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 		f.logf("request(%d, %v, %d, %s) %d...", fq.txid, typ, len(domain), domainSig, len(fq.packet))
 	}
 
-	resc := make(chan []byte, 1) // it's fine buffered or not
-	errc := make(chan error, 1)  // it's fine buffered or not too
-	raceStart := time.Now()      // when the startDelay of each resolver below starts running
+	resc := make(chan *Response, 1) // it's fine buffered or not
+	errc := make(chan error, 1)     // it's fine buffered or not too
+	raceStart := time.Now()         // when the startDelay of each resolver below starts running
 	for i := range resolvers {
 		go func(rr *resolverAndDelay) {
 			if rr.startDelay > 0 {
@@ -1439,17 +1627,19 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 	}
 
 	// deliverSuccess gives the client an upstream's successful response.
-	deliverSuccess := func(v []byte) error {
+	deliverSuccess := func(v *Response) error {
 		select {
 		case <-ctx.Done():
 			metricDNSFwdErrorContext.Add(1)
 			return fmt.Errorf("waiting to send response: %w", ctx.Err())
-		case responseChan <- packet{v, query.family, query.addr}:
+		case responseChan <- v:
 			if f.verboseFwd {
-				f.logf("response(%d, %v, %d) = %d, nil", fq.txid, typ, len(domain), len(v))
+				f.logf("response(%d, %v, %d) = %d, nil", fq.txid, typ, len(domain), len(v.Bs))
 			}
 			metricDNSFwdSuccess.Add(1)
-			f.health.SetHealthy(dnsForwarderFailing)
+			if trackHealth {
+				f.health.SetHealthy(dnsForwarderFailing)
+			}
 			return nil
 		}
 	}
@@ -1459,16 +1649,16 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 	// forwardWithDestChan, it either sends to responseChan and returns nil, or
 	// returns heldErr without sending.
 	deliverHeldResponse := func() error {
-		var res packet
+		var res *Response
 		if rcodeErr, ok := errors.AsType[rcodeResponseError](heldErr); ok {
-			res = packet{rcodeErr.res, query.family, query.addr}
+			res = &Response{Bs: rcodeErr.res}
 		} else {
 			r, err := servfailResponse(query)
 			if err != nil {
 				f.logf("building servfail response: %v", err)
 				return heldErr
 			}
-			res = r
+			res = &Response{Bs: r.bs}
 		}
 		select {
 		case <-ctx.Done():
@@ -1478,12 +1668,12 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 			for _, rr := range resolvers {
 				resolverAddrs = append(resolverAddrs, rr.name.Addr)
 			}
-			if f.acceptDNS {
+			if trackHealth && f.acceptDNS {
 				f.health.SetUnhealthy(dnsForwarderFailing, health.Args{health.ArgDNSServers: strings.Join(resolverAddrs, ",")})
 			}
 		case responseChan <- res:
 			if f.verboseFwd {
-				f.logf("forwarder response(%d, %v, %d) = %d, %v", fq.txid, typ, len(domain), len(res.bs), heldErr)
+				f.logf("forwarder response(%d, %v, %d) = %d, %v", fq.txid, typ, len(domain), len(res.Bs), heldErr)
 			}
 			return nil
 		}
@@ -1541,7 +1731,7 @@ func (f *forwarder) forwardWithDestChan(ctx context.Context, query packet, respo
 			for _, rr := range resolvers {
 				resolverAddrs = append(resolverAddrs, rr.name.Addr)
 			}
-			if f.acceptDNS {
+			if trackHealth && f.acceptDNS {
 				f.health.SetUnhealthy(dnsForwarderFailing, health.Args{health.ArgDNSServers: strings.Join(resolverAddrs, ",")})
 			}
 			return fmt.Errorf("waiting for response or error from %v: %w", resolverAddrs, ctx.Err())
@@ -1676,4 +1866,39 @@ func (p *closePool) Close() error {
 		c.Close()
 	}
 	return nil
+}
+
+// DoHMetadata captures data about the HTTP
+// request and response when a DNS request is
+// forwarded to a DoH server, e.g. PeerAPI DoH for
+// exit nodes or app connectors.
+//
+// As of 2026-09-24, the only known consumer is
+// feature/conn25, which uses the data to track
+// which app connector served a DNS request for
+// a client, and to extract authorization tokens
+// from the response headers, which it then uses
+// in further communication with the connector.
+type DoHMetadata struct {
+	// RequestURL is the URL of the DoH request
+	// that produced the response.
+	// It is passed as a pointer to avoid allocations.
+	// It should not be modified.
+	RequestURL *url.URL
+	// ResponseHeader is the DoH HTTP response headers.
+	// It references the actual headers which may or may
+	// not have been sent to the HTTP client.
+	// It should not be modified.
+	ResponseHeader http.Header
+}
+
+// Response is a DNS response in bytes, along with metadata
+// from the DoH server that served it, if it was served
+// by a DoH server.
+type Response struct {
+	// Bs is the wire-encoded DNS response.
+	Bs []byte
+	// DoHMeta is non-nil if the response came
+	// from a DoH server, and nil otherwise.
+	DoHMeta *DoHMetadata
 }

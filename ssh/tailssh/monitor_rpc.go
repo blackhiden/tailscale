@@ -11,7 +11,7 @@
 // that owns them:
 //
 //	{"id":N,"op":"dial","net":"unix","addr":"/run/user/1000/x.sock"}   request
-//	{"id":N,"op":"dial","ok":true}                                     reply carrying at most one fd
+//	{"id":N,"op":"dial","ok":true}                                reply carrying data and lifetime fds
 //	{"op":"exit","pid":123,"childID":1,"code":0}                                   unsolicited notification
 //
 // The caller assigns request IDs and replies echo them. The codec
@@ -28,12 +28,11 @@
 //
 // A dial or listen reply's descriptor is held open by its sender until
 // the receiver acknowledges it with an fdack frame naming the reply's
-// request ID. On darwin, a socket whose only reference is an in-flight
-// SCM_RIGHTS message is reclaimed by the kernel's unix-socket garbage
-// collector: its receive side is flushed and buffered data discarded
-// while recvmsg still returns a usable descriptor. Continuous
-// process-owned coverage across the handoff, released only on receipt,
-// closes that window.
+// request ID. On Darwin, a socket whose only reference is an in-flight
+// SCM_RIGHTS message can be reclaimed by the kernel's Unix-socket garbage
+// collector. In that case, recvmsg still returns a valid descriptor, but
+// the socket's receive buffer has been flushed and its data discarded.
+// Keeping the sender's copy open until receipt is acknowledged prevents this.
 
 package tailssh
 
@@ -42,23 +41,34 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
+	"runtime"
 	"time"
 
 	"golang.org/x/sys/unix"
+	"tailscale.com/types/jsonformat"
 )
+
+// scmRightsNeedsFdAck reports whether the sender of an SCM_RIGHTS
+// descriptor holds its copy open until the receiver acknowledges
+// receipt. Linux retains a kernel reference from sendmsg onward.
+// Other Unix platforms keep the sender's copy open to prevent
+// Darwin's Unix-socket garbage collector from flushing an in-flight
+// socket's receive buffer before recvmsg runs.
+const scmRightsNeedsFdAck = runtime.GOOS != "linux"
 
 // Monitor RPC operations.
 const (
-	opDial   = "dial"   // request {net:"unix", addr}. reply {ok} + connected fd
-	opListen = "listen" // request {net:"unix"|"tcp", addr, unlink?, agent?}. reply {ok, path} + listener fd
-	opExec   = "exec"   // request {argv, env, dir?, ctty?, envfd?, fds:0-4} + SCM_RIGHTS fds. reply {ok, pid, childID}
-	opSignal = "signal" // request {pid, childID, sig}. reply {ok}
-	opPing   = "ping"   // request {}. reply {ok}
-	opExit   = "exit"   // unsolicited notification {pid, childID, code}. no request ID
-	opFdAck  = "fdack"  // request {id of the reply whose descriptors were received}. no fds, no reply
+	opDial      = "dial"      // request {net:"unix", addr}. reply {ok} + data socket and lifetime pipe writer
+	opExec      = "exec"      // request {argv, env, dir?, ctty?, envfd?, fds:0-4} + SCM_RIGHTS fds. reply {ok, pid, childID}
+	opSignal    = "signal"    // request {pid, childID, sig}. reply {ok}
+	opTerminate = "terminate" // request {pid, childID, grace}. reply {ok}. Schedule group termination
+	opClose     = "close"     // request {}. reply {ok}. Graceful teardown
+	opPing      = "ping"      // request {}. reply {ok}
+	opKillAll   = "killall"   // request {}. reply {ok}. Terminate all session children at teardown
+	opExit      = "exit"      // unsolicited notification {pid, childID, code}. no request ID
+	opFdAck     = "fdack"     // request {id of the reply whose descriptors were received}. no fds, no reply
 )
 
 const (
@@ -102,11 +112,9 @@ type rpcFrame struct {
 	// Op is the operation, one of the op* constants.
 	Op string `json:"op"`
 
-	// dial and listen requests.
-	Net    string `json:"net,omitempty"`  // dial: always "unix". listen: "unix" or "tcp"
-	Addr   string `json:"addr,omitempty"` // target address to dial or bind
-	Unlink bool   `json:"unlink,omitzero"`
-	Agent  bool   `json:"agent,omitzero"` // listen: create the agent-forwarding socket
+	// dial requests.
+	Net  string `json:"net,omitempty"`  // dial: "unix"
+	Addr string `json:"addr,omitempty"` // target socket path to dial
 
 	// exec request. Stdio descriptors arrive as SCM_RIGHTS with the
 	// frame. Fds declares how many so the receiver can detect a
@@ -126,32 +134,36 @@ type rpcFrame struct {
 	// this flag is not a privilege boundary against tailscaled.
 	Incubator bool `json:"incubator,omitzero"`
 
-	// signal request, exit notification, and exec reply.
-	Pid     int    `json:"pid,omitzero"`
-	ChildID int64  `json:"childID,omitzero"` // exec request ID; required for signals
-	Sig     string `json:"sig,omitempty"`
-	Code    int    `json:"code,omitzero"` // exit notification only
+	// Signal and terminate requests, exit notifications, and exec replies.
+	Pid     int                               `json:"pid,omitzero"`
+	ChildID int64                             `json:"childID,omitzero"` // exec request ID; required for signals
+	Sig     string                            `json:"sig,omitempty"`
+	Code    int                               `json:"code,omitzero"`  // exit notification only
+	Grace   jsonformat.DurationAsIntegerNanos `json:"grace,omitzero"` // HUP-to-KILL delay for terminate
 
 	// Reply fields.
-	OK   bool   `json:"ok,omitzero"`
-	Err  string `json:"err,omitempty"`
-	Path string `json:"path,omitempty"` // listen reply: the bound socket's path
+	OK  bool   `json:"ok,omitzero"`
+	Err string `json:"err,omitempty"`
 }
 
 func rpcPingReq(id int64) rpcFrame {
 	return rpcFrame{ID: id, Op: opPing}
 }
 
-func rpcDialReq(id int64, addr string) rpcFrame {
-	return rpcFrame{ID: id, Op: opDial, Net: "unix", Addr: addr}
+func rpcKillAllReq(id int64) rpcFrame {
+	return rpcFrame{ID: id, Op: opKillAll}
 }
 
-func rpcListenReq(id int64, network, addr string, unlink, agent bool) rpcFrame {
-	return rpcFrame{ID: id, Op: opListen, Net: network, Addr: addr, Unlink: unlink, Agent: agent}
+func rpcDialReq(id int64, network, addr string) rpcFrame {
+	return rpcFrame{ID: id, Op: opDial, Net: network, Addr: addr}
 }
 
 func rpcExecReq(id int64, argv, env []string, dir string, ctty, envFd bool, nfds int) rpcFrame {
 	return rpcFrame{ID: id, Op: opExec, Argv: argv, Env: env, Dir: dir, Ctty: ctty, EnvFd: envFd, Fds: nfds}
+}
+
+func rpcTerminateReq(child monitorProcess, grace time.Duration) rpcFrame {
+	return rpcFrame{Op: opTerminate, Pid: child.PID, ChildID: child.ID, Grace: grace}
 }
 
 func rpcSignalReq(id int64, child monitorProcess, sig string) rpcFrame {
@@ -178,21 +190,21 @@ func rpcExitNotify(child monitorProcess, code int) rpcFrame {
 }
 
 // rpcFdAckReq acknowledges receipt of the descriptors a reply with the
-// given request ID carried. The sender of those descriptors holds its own
-// copies until this arrives; see replyFD in monitor.go for why.
+// given request ID carried. The sender keeps its copies open until this
+// acknowledgment arrives; see the socket-lifetime requirement above.
 func rpcFdAckReq(replyID int64) rpcFrame {
 	return rpcFrame{ID: replyID, Op: opFdAck}
 }
 
 // maxFdsForOp reports the maximum number of SCM_RIGHTS descriptors a
 // frame of op may carry in either direction. Exec carries child stdio.
-// Dial and listen replies carry the connected or bound socket.
+// Unix dial replies carry a data socket and lifetime pipe writer.
 func maxFdsForOp(op string) int {
 	switch op {
 	case opExec:
 		return rpcMaxFds
-	case opDial, opListen:
-		return 1
+	case opDial:
+		return 2
 	default:
 		return 0
 	}
@@ -256,7 +268,7 @@ func heraldFrames(rbuf []byte, sets [][]int, queued func(k int) bool) ([]int, er
 	return frames, nil
 }
 
-// recvFds parses the SCM_RIGHTS descriptors from the ancillary data of
+// recvFdSets parses the SCM_RIGHTS descriptors from the ancillary data of
 // one ReadMsgUnix call, using the oob slice and flags that call
 // returned, and marks every received descriptor close-on-exec before
 // returning. The caller owns the returned descriptors.
@@ -408,70 +420,61 @@ func newRPCConn(c *net.UnixConn) *rpcConn {
 	}
 }
 
-// readFrame reads the next complete frame and the descriptors that
-// arrived with it. The caller owns the returned descriptors and must
-// close them, typically by passing them to wrapUnixConn. Read deadlines
-// are the caller's concern; a read timeout returns os.ErrDeadlineExceeded
-// and preserves any partially received line, and any other error closes
-// the held descriptors and leaves the connection broken.
-func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
+// discardQueued closes any descriptor sets queued for unread frames
+// and clears the read buffer after a fatal decode or framing error.
+func (m *rpcConn) discardQueued() {
+	for _, set := range m.lineFds {
+		closeFds(set)
+	}
+	m.lineFds = nil
+	m.rbuf = nil
+}
+
+// readRawFrame reads the next complete JSON frame line and any
+// descriptors that arrived with it. The caller owns the returned
+// descriptors and must close them. Read deadlines are the caller's
+// concern. A read timeout returns [os.ErrDeadlineExceeded] and
+// preserves any partially received line. Any other error closes the
+// held descriptors and leaves the connection broken.
+func (m *rpcConn) readRawFrame() (line []byte, fds []int, err error) {
 	// On any error other than a read timeout, close the descriptor sets
 	// still queued in lineFds. Each error return closes its own fd set
 	// before returning.
 	defer func() {
 		if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 			closeFds(fds)
-			for _, set := range m.lineFds {
-				closeFds(set)
-			}
-			m.lineFds = nil
-			m.rbuf = nil
+			m.discardQueued()
 		}
 	}()
 
 	for {
-		// A complete line is buffered. Strip the newline, decode and return.
+		// A complete line is buffered. Strip the newline and return.
 		if i := bytes.IndexByte(m.rbuf, '\n'); i >= 0 {
 			var lfds []int
 			if len(m.lineFds) > 0 {
 				lfds, m.lineFds = m.lineFds[0], m.lineFds[1:]
 			}
-			line := m.rbuf[:i]
+			rawLine := m.rbuf[:i]
 			m.rbuf = m.rbuf[i+1:]
-			if len(line) > rpcMaxLine {
+			if len(rawLine) > rpcMaxLine {
 				closeFds(lfds)
-				return f, nil, fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(line), rpcMaxLine)
+				return nil, nil, fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(rawLine), rpcMaxLine)
 			}
-			if bytes.IndexByte(line, 0) >= 0 {
+			if bytes.IndexByte(rawLine, 0) >= 0 {
 				closeFds(lfds)
-				return f, nil, errors.New("monitor rpc: NUL byte in frame")
+				return nil, nil, errors.New("monitor rpc: NUL byte in frame")
 			}
-			if err := json.Unmarshal(line, &f); err != nil {
-				closeFds(lfds)
-				return f, nil, fmt.Errorf("monitor rpc: bad frame: %w", err)
-			}
-			if err := f.checkFds(len(lfds)); err != nil {
-				closeFds(lfds)
-				return f, nil, err
-			}
-			return f, lfds, nil
+			return rawLine, lfds, nil
 		}
 
 		// No newline yet. Refuse to buffer past the cap before reading more.
 		if len(m.rbuf) > rpcMaxLine {
-			return f, nil, fmt.Errorf("monitor rpc: frame exceeds %d-byte line cap", rpcMaxLine)
+			return nil, nil, fmt.Errorf("monitor rpc: frame exceeds %d-byte line cap", rpcMaxLine)
 		}
 
-		n, oobn, flags, _, rerr := m.c.ReadMsgUnix(m.readBuf, m.oobBuf)
+		n, sets, rerr := readMsgUnixCloseOnExec(m.c, m.readBuf, m.oobBuf)
 		if rerr != nil {
-			return f, nil, rerr
-		}
-		if n == 0 && oobn == 0 {
-			return f, nil, io.EOF
-		}
-		sets, ferr := recvFdSets(m.oobBuf[:oobn], flags)
-		if ferr != nil {
-			return f, nil, ferr
+			return nil, nil, rerr
 		}
 		m.rbuf = append(m.rbuf, m.readBuf[:n]...)
 
@@ -500,7 +503,7 @@ func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
 			return k < len(m.lineFds) && m.lineFds[k] != nil
 		})
 		if aerr != nil {
-			return f, nil, failSets(aerr)
+			return nil, nil, failSets(aerr)
 		}
 		for i, k := range frames {
 			for len(m.lineFds) <= k {
@@ -512,6 +515,56 @@ func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
 		// the line parser.
 		m.rbuf = bytes.ReplaceAll(m.rbuf, []byte{rpcFdHerald}, nil)
 	}
+}
+
+// readFrame reads the next complete frame and the descriptors that
+// arrived with it. The caller owns the returned descriptors and must
+// close them, typically by passing them to wrapUnixConn. Read deadlines
+// are the caller's concern; a read timeout returns os.ErrDeadlineExceeded
+// and preserves any partially received line, and any other error closes
+// the held descriptors and leaves the connection broken.
+func (m *rpcConn) readFrame() (f rpcFrame, fds []int, err error) {
+	line, lfds, err := m.readRawFrame()
+	if err != nil {
+		return f, nil, err
+	}
+	if err := json.Unmarshal(line, &f); err != nil {
+		closeFds(lfds)
+		m.discardQueued()
+		return f, nil, fmt.Errorf("monitor rpc: bad frame: %w", err)
+	}
+	if err := f.checkFds(len(lfds)); err != nil {
+		closeFds(lfds)
+		m.discardQueued()
+		return f, nil, err
+	}
+	return f, lfds, nil
+}
+
+// writeRawFrame writes one newline-terminated JSON line with optional
+// descriptors using m.writeTimeout. Validation errors leave the
+// channel usable. Transport errors close it.
+func (m *rpcConn) writeRawFrame(b []byte, fds ...int) error {
+	return m.writeRawFrameWithTimeout(b, m.writeTimeout, fds...)
+}
+
+// writeRawFrameWithTimeout writes one newline-terminated JSON line
+// with optional descriptors, bounded by timeout. Validation errors
+// leave the channel usable. Transport errors close it.
+func (m *rpcConn) writeRawFrameWithTimeout(b []byte, timeout time.Duration, fds ...int) error {
+	if len(b) > rpcMaxLine {
+		return fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(b), rpcMaxLine)
+	}
+	if err := m.c.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		m.c.Close()
+		return err
+	}
+	defer m.c.SetWriteDeadline(time.Time{})
+	if err := writeLine(unixSender{m.c}, b, fds); err != nil {
+		m.c.Close()
+		return err
+	}
+	return nil
 }
 
 // writeFrame encodes f as one JSON line and writes it. See sendFds for
@@ -527,19 +580,7 @@ func (m *rpcConn) writeFrame(f rpcFrame, fds ...int) error {
 		return err
 	}
 	b = append(b, '\n')
-	if len(b) > rpcMaxLine {
-		return fmt.Errorf("monitor rpc: frame of %d bytes exceeds %d-byte line cap", len(b), rpcMaxLine)
-	}
-	if err := m.c.SetWriteDeadline(time.Now().Add(m.writeTimeout)); err != nil {
-		m.c.Close()
-		return err
-	}
-	defer m.c.SetWriteDeadline(time.Time{})
-	if err := writeLine(unixSender{m.c}, b, fds); err != nil {
-		m.c.Close()
-		return err
-	}
-	return nil
+	return m.writeRawFrame(b, fds...)
 }
 
 // wrapUnixConn wraps a raw file descriptor in a *net.UnixConn for read,

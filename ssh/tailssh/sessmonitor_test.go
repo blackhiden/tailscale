@@ -1,7 +1,7 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
-//go:build (linux && !android) || (darwin && !ios)
+//go:build (linux && !android) || (darwin && !ios) || freebsd || openbsd
 
 // Session-through-the-monitor tests: a real gliderssh session served by
 // a real tailssh conn whose child is spawned by a real ssh-monitor
@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -58,8 +60,11 @@ const incubFdsDumpMarker = "INCUB-FDS-DUMP"
 // monitor requires and rewrites to its spawn-bound identity. The values
 // are placeholders; the monitor overwrites them, so these test children
 // need not carry the real connection identity.
+//
+// The argv is a "/bin/sh -c" command. Its $0 is set to "sh" ahead of the
+// flags, since FreeBSD's sh rejects a $0 that begins with "--".
 func incubatorChildArgv(argv []string) []string {
-	return append(slices.Clone(argv),
+	return append(slices.Clone(argv), "sh",
 		"--uid=1", "--gid=1", "--groups=1", "--local-user=test-user")
 }
 
@@ -93,6 +98,9 @@ func TestSSHIncubatorHelperProcess(t *testing.T) {
 			if path := incubDumpArg(os.Args[i+2:]); path != "" {
 				dumpChildFdsTo(path, "incubator")
 			}
+			// On macOS, login runs os.Executable, which is this test
+			// binary, so route it to TestSSHLoginCmdHelperProcess.
+			loginCmdSpawnPrefix = testLoginCmdPrefix
 			if err := beIncubator(os.Args[i+2:]); err != nil {
 				fmt.Fprintln(os.Stderr, "ssh incubator child:", err)
 				os.Exit(1)
@@ -108,10 +116,13 @@ func TestSSHIncubatorHelperProcess(t *testing.T) {
 // self-exec helper tests and returns nothing. Cleanup restores both.
 func monitorSessionSeams(t *testing.T) {
 	t.Helper()
-	oldMon, oldInc := monitorSpawnPrefix, incubatorSpawnPrefix
+	oldMon, oldInc, oldSpawner := monitorSpawnPrefix, incubatorSpawnPrefix, fwdSpawnerSpawnPrefix
 	monitorSpawnPrefix = testMonitorPrefix
 	incubatorSpawnPrefix = testIncubatorPrefix
-	t.Cleanup(func() { monitorSpawnPrefix, incubatorSpawnPrefix = oldMon, oldInc })
+	fwdSpawnerSpawnPrefix = testFwdSpawnerPrefix
+	t.Cleanup(func() {
+		monitorSpawnPrefix, incubatorSpawnPrefix, fwdSpawnerSpawnPrefix = oldMon, oldInc, oldSpawner
+	})
 }
 
 // newMonitorSessionServer is newMonitorSessionServerFor with the
@@ -196,7 +207,8 @@ func newMonitorSessionServerFor(
 	}
 	// Tear the conn's monitor down with the conn (HandleConn is driven
 	// directly below, so HandleSSHConn's teardown does not run).
-	t.Cleanup(sc.closeFwdMonitor)
+	t.Cleanup(sc.closeConnMonitor)
+	t.Cleanup(srv.closeFwdSpawner)
 
 	sc.insecureSkipTailscaleAuth = true
 
@@ -207,10 +219,14 @@ func newMonitorSessionServerFor(
 	// /bin/sh: a predictable direct child of the incubator.
 	um.loginShellCached = "/bin/sh"
 	sc.localUser = um
-	// The bound user's groups, like clientAuth would have captured them
-	// (the incubator argv's --groups must be non-empty): for a conn bound
-	// to another uid use that user's own primary group, not the test
-	// process's (root-run) groups.
+	// Latch the auth-time policy spelling for this synthetic conn.
+	sc.mappedLocalUser = lu.Username
+	if rule != nil {
+		sc.mappedLocalUser = rule.SSHUsers["test"]
+	}
+	// The bound user's groups, like clientAuth would have captured them:
+	// for a conn bound to another uid use that user's own primary group,
+	// not the test process's (root-run) groups.
 	if um.Uid == strconv.Itoa(os.Getuid()) {
 		for _, g := range testGroups(t) {
 			sc.userGroupIDs = append(sc.userGroupIDs, strconv.Itoa(g))
@@ -334,8 +350,8 @@ func TestSessionMonitorExitStatusOrder(t *testing.T) {
 }
 
 // TestSessionMonitorPTY drives a pty session through the monitor: the
-// slave fds travel to the monitor via SCM_RIGHTS, the monitor applies
-// Setsid+Setctty (slave as fd 0), and the client's window-change requests
+// PTY child descriptors travel to the monitor via SCM_RIGHTS, which applies
+// Setsid+Setctty with the PTY child endpoint as fd 0. Window-change requests
 // are applied by the resizeWindow goroutine's own master descriptor. The
 // client requests a pty at 10x40, the child reports its size, then the
 // window is changed to 24x80 and the child reports the new size, pinning
@@ -421,13 +437,10 @@ exit 3
 	}
 }
 
-// TestSessionMonitorConnCloseKillsHupImmuneChild pins the teardown
-// escalation on the conn-close paths, revocation, Shutdown, and plain
-// teardown: the monitor's own teardown must SIGKILL the HUP-immune
-// group, in both orderings of the session's own HUP escalation against
-// the conn teardown (kick-then-close and close-without-kick).
+// TestSessionMonitorConnCloseKillsHupImmuneChild checks that connection close
+// kills mandated sessions and preserves other sessions, regardless of HUP handling.
 func TestSessionMonitorConnCloseKillsHupImmuneChild(t *testing.T) {
-	for _, mode := range []string{"kick-then-close", "close-without-kick"} {
+	for _, mode := range []string{"mandated", "graceful", "graceful-default-hup"} {
 		t.Run(mode, func(t *testing.T) {
 			lu := fwdTestIdentity(t)
 			c := newFwdTestConn(t, lu, &tailcfg.SSHAction{Accept: true})
@@ -439,10 +452,12 @@ func TestSessionMonitorConnCloseKillsHupImmuneChild(t *testing.T) {
 				logf: t.Logf,
 			}
 
-			// An HUP-immune child, like TestSessionMonitorHangupEscalation:
-			// sh traps (ignores) SIGHUP, so only the group SIGKILL ends it.
-			// The marker gates on the trap being installed.
-			cmd := exec.Command("/bin/sh", "-c", "trap '' HUP; echo ready; while :; do sleep 1; done")
+			// Mandated termination must kill a HUP-immune child.
+			command := "trap '' HUP; echo ready; while :; do sleep 1; done"
+			if mode == "graceful-default-hup" {
+				command = "echo ready; exec sleep 300"
+			}
+			cmd := exec.Command("/bin/sh", "-c", command)
 			cmd.Args = incubatorChildArgv(cmd.Args)
 			stdin, stdinKeep, err := os.Pipe()
 			if err != nil {
@@ -476,22 +491,34 @@ func TestSessionMonitorConnCloseKillsHupImmuneChild(t *testing.T) {
 			}
 			pid := ss.monChild.PID
 
-			if mode == "kick-then-close" {
-				// The revocation kick (what killProcessOnContextDone does
-				// when the session ctx is canceled); its escalation timer
-				// races the conn teardown, which closes the monitor.
-				ss.hangupMonitorProcess()
+			if mode == "mandated" {
+				// Terminate this session without setting the connection-wide flag.
+				ss.hangupMonitorProcess(true)
 			}
-			// The conn teardown: every conn-close path funnels here
-			// (HandleSSHConn's deferred closeFwdMonitor). Close waits for
-			// the monitor to exit, so on return the teardown sweeps
-			// (HUP, then SIGKILL for survivors) have run.
-			c.closeFwdMonitor()
+			// Wait for monitor teardown to finish.
+			c.closeConnMonitor()
 
-			// The child must be dead and reaped by the monitor's own
-			// teardown: signal 0 returns ESRCH once the monitor has reaped
-			// it. Bound: the teardown's two sweeps (≤2s each) inside
-			// Close's 5s monitor-exit wait, plus slack.
+			if strings.HasPrefix(mode, "graceful") {
+				// Allow time for a parent-death signal before checking liveness.
+				// pidGone treats Linux zombies as dead.
+				time.Sleep(200 * time.Millisecond)
+				if pidGone(pid) {
+					t.Fatalf("child %d did not survive a graceful conn close", pid)
+				}
+				// Kill the survivor and wait for exit.
+				_ = unix.Kill(-pid, unix.SIGKILL)
+				_ = unix.Kill(pid, unix.SIGKILL)
+				deadline := time.Now().Add(10 * time.Second)
+				for !pidGone(pid) {
+					if time.Now().After(deadline) {
+						t.Fatalf("failed to clean up surviving child %d", pid)
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+				return
+			}
+
+			// Teardown must kill and reap the child within its shutdown bound.
 			deadline := time.Now().Add(monTeardownReap*2 + 5*time.Second)
 			for {
 				if err := unix.Kill(pid, 0); err != nil {
@@ -506,12 +533,18 @@ func TestSessionMonitorConnCloseKillsHupImmuneChild(t *testing.T) {
 	}
 }
 
-// TestSessionMonitorTeardownKillsSamePgidStraggler pins the teardown
-// SIGKILL's scope: a HUP-immune member of the session child's own
-// process group whose leader dies to the teardown SIGHUP must be
-// killed via the pgid set snapshot taken at teardown entry, not via
-// surviving table entries.
+// TestSessionMonitorTeardownKillsSamePgidStraggler checks that teardown kills
+// HUP-immune group members after their leader exits.
 func TestSessionMonitorTeardownKillsSamePgidStraggler(t *testing.T) {
+	testSessionMonitorTerminatedStraggler(t, true)
+}
+
+func TestSessionMonitorEscalationKillsSamePgidStraggler(t *testing.T) {
+	testSessionMonitorTerminatedStraggler(t, false)
+}
+
+func testSessionMonitorTerminatedStraggler(t *testing.T, closeMonitor bool) {
+	t.Helper()
 	lu := fwdTestIdentity(t)
 	c := newFwdTestConn(t, lu, &tailcfg.SSHAction{Accept: true})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -522,12 +555,7 @@ func TestSessionMonitorTeardownKillsSamePgidStraggler(t *testing.T) {
 		logf: t.Logf,
 	}
 
-	// The leader (sh) dies to the group SIGHUP. The nohup'd member of
-	// its group ignores HUP (nohup's SIG_IGN survives exec) and would
-	// survive the teardown under the entry-keyed SIGKILL: the first reap
-	// sweep reaps the leader and drops the table entry, so only the
-	// snapshot pgid set still names the group. The inner sh prints its
-	// own pid first so the test can watch it.
+	// The leader exits on HUP. Its background child ignores HUP and reports its PID.
 	cmd := exec.Command("/bin/sh", "-c",
 		"nohup sh -c 'echo $$; exec sleep 300' & echo ready; wait")
 	cmd.Args = incubatorChildArgv(cmd.Args)
@@ -582,19 +610,26 @@ func TestSessionMonitorTeardownKillsSamePgidStraggler(t *testing.T) {
 		}
 	}
 
-	// The conn teardown: closeFwdMonitor runs the monitor's teardown,
-	// group SIGHUP (kills the leader, sweep reaps it, entry dropped),
-	// then the SIGKILL pass over the snapshot pgid set.
-	c.closeFwdMonitor()
+	t.Cleanup(func() { _ = unix.Kill(-ss.monChild.PID, unix.SIGKILL) })
+	ss.hangupMonitorProcess(true)
+	if closeMonitor {
+		c.closeConnMonitor()
+	} else {
+		// Check leader exit before timer escalation.
+		if err := tstest.WaitFor(time.Second, func() error {
+			if !pidGone(ss.monChild.PID) {
+				return errors.New("leader still alive")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if pidGone(straggler) {
+			t.Fatal("straggler did not survive HUP")
+		}
+	}
 
-	// The straggler must be dead and gone. Bound: the teardown's two
-	// sweeps (≤2s each) inside Close's 5s monitor-exit wait, plus slack.
-	// A killed straggler whose parent is gone can linger as a zombie
-	// adopted by a PID 1 that does not reap (the privileged CI
-	// container); kill(pid, 0) succeeds for zombies, so liveness is
-	// checked through the /proc state on linux, where a Z state counts
-	// as gone. Elsewhere the adopter reaps promptly and kill(pid, 0)
-	// suffices.
+	// Allow escalation and reap time. Orphaned Linux zombies count as dead.
 	deadline = time.Now().Add(monTeardownReap*2 + 5*time.Second)
 	for {
 		if pidGone(straggler) {
@@ -607,26 +642,34 @@ func TestSessionMonitorTeardownKillsSamePgidStraggler(t *testing.T) {
 	}
 }
 
-// pidGone reports whether pid no longer names a live process. On linux
-// it reads /proc: a missing entry or a zombie (state Z) means gone.
-// Elsewhere kill(pid, 0) is the check; the platforms in this file's
-// build tag reap orphans promptly, so a lingering zombie is not
-// expected there.
-func pidGone(pid int) bool {
-	if runtime.GOOS == "linux" {
-		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-		if err != nil {
-			return true // gone
-		}
-		// The state field follows the comm field, which may contain
-		// spaces and parentheses; take the field after the last ')'.
-		i := bytes.LastIndexByte(b, ')')
-		if i < 0 || i+2 >= len(b) {
-			return false
-		}
-		return b[i+2] == 'Z'
+func TestPIDGoneWithUnreapedChild(t *testing.T) {
+	cmd := exec.Command("/bin/sleep", "300")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
-	return unix.Kill(pid, 0) != nil
+	t.Cleanup(func() {
+		cmd.Process.Kill()
+		cmd.Wait()
+	})
+	pid := cmd.Process.Pid
+	if pidGone(pid) {
+		t.Fatal("live child reported dead")
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the child unreaped until after the liveness checks.
+	if err := tstest.WaitFor(5*time.Second, func() error {
+		if !pidGone(pid) {
+			return errors.New("unreaped child reported alive")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Kill(pid, 0); err != nil {
+		t.Fatalf("child was reaped before cleanup: %v", err)
+	}
 }
 
 // TestWaitMonitorProcessExitNotificationWins checks priority and repeatable
@@ -805,7 +848,7 @@ func TestSessionMonitorHangupEscalation(t *testing.T) {
 		t.Fatalf("child output = %q; want ready (the HUP trap is installed)", marker)
 	}
 
-	ss.hangupMonitorProcess()
+	ss.hangupMonitorProcess(true)
 
 	// The child must die via the SIGKILL escalation (128+9) within the
 	// escalation window plus slack.
@@ -864,8 +907,111 @@ func TestLaunchViaMonitorRefusesCanceledContext(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("launchViaMonitor = %v; want context.Canceled", err)
 	}
-	if mc := c.fwdMonitorIfAny(); mc != nil {
+	if mc := c.connMonitorIfAny(); mc != nil {
 		t.Fatal("launchViaMonitor spawned a monitor for a canceled session")
+	}
+}
+
+// TestSessionRevokedDuringRecorderStallNoMonitorLeak pins the
+// monitor-respawn leak end to end. A revocation landing while a
+// session is between attach and launch, here stalled in recorder setup,
+// the same window that contains the agent-forwarding policy recheck,
+// must not, once the recorder setup completes, spawn the session child
+// through a freshly respawned monitor.
+func TestSessionRevokedDuringRecorderStallNoMonitorLeak(t *testing.T) {
+	// A local recorder that accepts the recording POST but stalls before
+	// the 100-continue that unblocks startNewRecording, pinning run() in
+	// its recorder setup while the revocation lands.
+	postArrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	releaseRecorder := sync.OnceFunc(func() { close(release) })
+	recSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "HEAD" && r.URL.Path == "/v2/record":
+			// No V2 support is advertised. That forces the V1 /record path.
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == "POST" && r.URL.Path == "/record":
+			select {
+			case postArrived <- struct{}{}:
+			default:
+			}
+			<-release
+			// The first body read triggers the 100-continue.
+			io.Copy(io.Discard, r.Body)
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(recSrv.Close)
+	// Unblock the handler before Close waits for it, even on a Fatal path.
+	t.Cleanup(releaseRecorder)
+	recIPPort, err := netip.ParseAddrPort(recSrv.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rule := &tailcfg.SSHRule{
+		SSHUsers: map[string]string{"test": ""},
+		Action: &tailcfg.SSHAction{
+			Accept:    true,
+			Recorders: []netip.AddrPort{recIPPort},
+		},
+	}
+	connCh := make(chan *conn, 1)
+	addr := newMonitorSessionServerFor(t, nil, nil, rule, false, func(c *conn, s gliderssh.Session) {
+		select {
+		case connCh <- c:
+		default:
+		}
+		c.newSSHSession(s).run()
+	})
+
+	cl, err := gossh.Dial("tcp", addr, &gossh.ClientConfig{
+		HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		Timeout:         15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	s, err := cl.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start("sleep 60"); err != nil {
+		t.Fatal(err)
+	}
+
+	c := <-connCh
+	select {
+	case <-postArrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("recorder POST never arrived; the session never reached its recorder setup")
+	}
+
+	// The revocation lands mid-stall. Every session ctx is canceled and
+	// the transport is closed.
+	c.revokeConn("test revocation")
+	// This is the conn teardown that HandleSSHConn's deferred
+	// closeConnMonitor performs once the conn is done.
+	c.closeConnMonitor()
+
+	// Release the recorder. startNewRecording completes and run() walks
+	// into launchProcess on the revoked conn, the spawn window. The
+	// canceled-ctx refusal and the closed monitor must each do their
+	// job, so no child and no respawned monitor appear.
+	releaseRecorder()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if mc := c.connMonitorIfAny(); mc != nil {
+			t.Fatal("a monitor was spawned on the torn-down conn; nobody would close it (respawn leak)")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// And the closed flag must refuse any late spawn outright.
+	if _, err := c.connMonitor(); err == nil {
+		t.Fatal("connMonitor respawned a monitor on the torn-down conn")
 	}
 }
 
@@ -874,10 +1020,10 @@ func TestLaunchViaMonitorRefusesCanceledContext(t *testing.T) {
 func TestHangupMonitorProcessAfterMonitorClosed(t *testing.T) {
 	lu := fwdTestIdentity(t)
 	c := newFwdTestConn(t, lu, &tailcfg.SSHAction{Accept: true})
-	if _, err := c.fwdMonitor(); err != nil {
+	if _, err := c.connMonitor(); err != nil {
 		t.Fatal(err)
 	}
-	c.closeFwdMonitor()
+	c.closeConnMonitor()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -901,10 +1047,10 @@ func TestHangupMonitorProcessAfterMonitorClosed(t *testing.T) {
 		logf:     t.Logf,
 		monChild: monitorProcess{PID: cmd.Process.Pid, ID: 1},
 	}
-	if !ss.hangupMonitorProcess() {
+	if !ss.hangupMonitorProcess(true) {
 		t.Fatal("monitor session took the direct hangup path")
 	}
-	if got := c.fwdMonitorIfAny(); got != nil {
+	if got := c.connMonitorIfAny(); got != nil {
 		t.Fatal("hangup recreated a closed monitor")
 	}
 	if _, err := io.WriteString(stdin, "alive\n"); err != nil {

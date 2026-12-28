@@ -53,6 +53,10 @@ type OSImage struct {
 	gokrazyKeep []featuretags.FeatureTag
 }
 
+// OSImageLinux is a type alias used by tests to signal to the the matrix text
+// code generator (natlab-test-matrix) that Linux variants should be generated.
+type OSImageLinux = OSImage
+
 // gokrazyMakeArgs returns the arguments to make in the gokrazy directory
 // that build the gokrazy image img, and the name of the qcow2 file that
 // writes there.
@@ -148,6 +152,14 @@ var (
 		Family:   LinuxDebian,
 	}
 
+	// Debian13 is Debian 13 (Trixie) generic cloud image.
+	Debian13 = OSImage{
+		Name:     "debian-13",
+		URL:      "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2",
+		MemoryMB: 1024,
+		Family:   LinuxDebian,
+	}
+
 	// FreeBSD150 is FreeBSD 15.0-RELEASE with BASIC-CLOUDINIT (nuageinit) support.
 	// The image is distributed as xz-compressed qcow2.
 	FreeBSD150 = OSImage{
@@ -213,6 +225,17 @@ func ensureImage(ctx context.Context, img OSImage) error {
 
 	// Use a filename based on the image name.
 	cachedPath := filepath.Join(cacheDir, img.Name+".qcow2")
+
+	// Hold a lock on the image while we check for and download it, so that
+	// concurrent callers download it only once and the rest find it cached.
+	// [Env.ensureImage] already does that for the nodes of one test, but not
+	// for separate tests, or separate test processes sharing the cache.
+	unlock, err := lockFile(cachedPath + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	if _, err := os.Stat(cachedPath); err == nil {
 		// If we have a SHA256 to verify, check it.
 		if img.SHA256 != "" {

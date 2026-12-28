@@ -8,20 +8,21 @@
 // authorized, and speaks the protocol of monitor_rpc.go over the
 // socketpair fd it inherits at spawn.
 //
-// The monitor owns every child process the connection spawns. Session
+// The monitor owns the connection's long-lived child processes. Session
 // children are the incubator in incubator.go, spawned with the
 // monitor's credentials because the incubator needs root to exec
 // login and su and to register the login session. Forwarding children
-// in fwdchild.go are one-shot dial and bind workers, spawned with the
-// connection user's credentials.
+// in fwdchild.go are Unix -L dial relays, spawned with the connection
+// user's credentials; one-shot TCP dials and listeners run under the
+// server-wide ssh-fwd-spawner in fwdspawner.go instead.
 //
 // The connection's identity, the uid, gid, and groups of its
 // localUser, is fixed in argv at spawn. Only the event loop touches
 // the RPC channel, the child table, and file descriptors.
 //
-// RPC EOF or an external SIGHUP tears the connection down. Every child
-// group is SIGHUPed, then a bounded reap sweep runs, and surviving
-// groups are SIGKILLed before the monitor exits.
+// Graceful close preserves session children unless termination is required.
+// RPC loss and external SIGHUP terminate all children. Forwarding children
+// always terminate.
 
 package tailssh
 
@@ -44,28 +45,55 @@ import (
 )
 
 const (
-	// monExecOpDeadline bounds the exec op's spawn-and-reply phase. It
-	// does not bound the child's lifetime.
+	// monExecOpDeadline is the maximum accepted duration of an exec spawn.
+	// It is checked after cmd.Start returns; it does not interrupt Start
+	// or limit the child's lifetime.
 	monExecOpDeadline = 30 * time.Second
 
-	// monFwdOpDeadline bounds a one-shot forwarding child from spawn to
+	// monFwdOpDeadline bounds a forwarding child from spawn to
 	// result. On expiry the child's group is SIGKILLed.
 	monFwdOpDeadline = 10 * time.Second
 
-	// monTeardownReap bounds each reap sweep in teardown. A child still
-	// alive after the SIGKILL sweep is uninterruptible. It is left in
-	// its own group and abandoned.
+	// monTeardownReap bounds the teardown grace period and reap wait.
 	monTeardownReap = 2 * time.Second
 )
 
 // monChild is one entry of the monitor's child table, keyed by pid.
-// Every child leads its own group, so pgid equals pid. A oneshot
-// child, a dialer or listener, reports its outcome in its op's reply,
-// and its exit is reaped silently by the sweep after its SIGCHLD.
+// Every child leads its own group, so pgid equals pid. A forwarding
+// child (Unix -L dial relay) reports its outcome in the dial reply,
+// relays bytes until closed, and is reaped silently by the sweep
+// after its SIGCHLD.
 type monChild struct {
 	pgid    int   // the child's process group. Equal to its pid.
 	id      int64 // exec request ID, or zero for a forwarding child
-	oneshot bool  // dialer or listener child. Outcome carried by the op reply.
+	oneshot bool  // forwarding relay child; outcome carried by the op reply, no exit notification
+
+	// killAt is the SIGKILL deadline. While nonzero, the leader remains
+	// unreaped to prevent PID and process-group reuse.
+	killAt time.Time
+
+	// notified is whether the child's exit has been reported, possibly
+	// before reaping.
+	notified bool
+
+	// exited is whether exitWS holds the wait status of the unreaped
+	// child. See [exitWatcher].
+	exited bool
+	exitWS unix.WaitStatus
+}
+
+// beginTermination sends SIGHUP and sets the SIGKILL deadline once.
+func (c *monChild) beginTermination(grace time.Duration) {
+	if c.killAt.IsZero() {
+		c.killAt = time.Now().Add(grace)
+		_ = killGroup(c.pgid, unix.SIGHUP)
+	}
+}
+
+// kill sends SIGKILL and permits reaping the leader.
+func (c *monChild) kill() {
+	_ = killGroup(c.pgid, unix.SIGKILL)
+	c.killAt = time.Time{}
 }
 
 // monitor is the running ssh-monitor process state, owned entirely by
@@ -77,11 +105,21 @@ type monitor struct {
 	hup      chan os.Signal
 	broken   bool // a reply or notification write failed. Leave the loop.
 
+	// killAll requires teardown to terminate all session children.
+	killAll bool
+
+	// gracefulClose records receipt of an explicit close request.
+	gracefulClose bool
+
+	// exits reports session children's exits before they are reaped,
+	// where the platform supports it.
+	exits exitWatcher
+
 	// pendingFds holds relayed dial/listen descriptors, keyed by request
 	// ID, from the reply write until tailscaled's fdack receipt. See
 	// replyFD and the monitor_rpc.go header for the darwin kernel
 	// behavior this coverage exists for.
-	pendingFds map[int64]int
+	pendingFds map[int64][]int
 }
 
 // monitorArgs are the monitor's spawn arguments, in the style of
@@ -182,7 +220,7 @@ func beMonitor(args []string) error {
 		conn:       newRPCConn(conn),
 		args:       ma,
 		children:   make(map[int]*monChild),
-		pendingFds: make(map[int64]int),
+		pendingFds: make(map[int64][]int),
 		hup:        hup,
 	}
 	return m.loop()
@@ -196,22 +234,16 @@ func beMonitor(args []string) error {
 // Both raw socketpair ends are close-on-exec at creation, as is the
 // parent end's wrapUnixConn dup.
 //
-// env is used exactly as given: a nil env gives the child an empty
-// environment, never the spawner's. Callers spawn the privileged
-// monitor with the daemon's environment and user-identity children with
-// none, so the daemon's environment never reaches a child running as
-// the connection's user.
+// env is used exactly as given. A nil env gives the child an empty
+// environment, never the spawner's. Callers give the privileged
+// monitor the daemon's environment without the systemd service
+// variables, and give user-identity children an empty environment.
+// The daemon's environment never reaches a child running as the
+// connection's user.
 func spawnRPCChild(prefix, exe string, argv, env []string, attr *syscall.SysProcAttr) (*exec.Cmd, *net.UnixConn, error) {
-	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	pair, err := socketpairCloseOnExec()
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: socketpair: %w", prefix, err)
-	}
-	for _, fd := range pair {
-		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
-			unix.Close(pair[0])
-			unix.Close(pair[1])
-			return nil, nil, fmt.Errorf("%s: fcntl(F_SETFD) on socketpair: %w", prefix, err)
-		}
 	}
 	childEnd := os.NewFile(uintptr(pair[1]), prefix+"-child")
 	parentConn, err := wrapUnixConn(pair[0]) // consumes the raw parent end
@@ -234,6 +266,35 @@ func spawnRPCChild(prefix, exe string, argv, env []string, attr *syscall.SysProc
 	// The child has its own dup since Start. Drop ours.
 	childEnd.Close()
 	return cmd, parentConn, nil
+}
+
+// sshHelperRuntimeEnv returns a copy of base configured for SSH
+// helper processes. It sets GOMAXPROCS=1 so each helper allocates one
+// Go P and appends disablethp=1 to GODEBUG so Go's heap opts out of
+// Linux transparent huge pages. Passing nil returns only those two
+// variables.
+func sshHelperRuntimeEnv(base []string) []string {
+	out := make([]string, 0, len(base)+2)
+	var goDebugVal string
+	hasGoDebug := false
+	for _, kv := range base {
+		switch {
+		case strings.HasPrefix(kv, "GOMAXPROCS="):
+			continue
+		case strings.HasPrefix(kv, "GODEBUG="):
+			goDebugVal = strings.TrimPrefix(kv, "GODEBUG=")
+			hasGoDebug = true
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GOMAXPROCS=1")
+	if hasGoDebug && goDebugVal != "" {
+		out = append(out, "GODEBUG="+goDebugVal+",disablethp=1")
+	} else {
+		out = append(out, "GODEBUG=disablethp=1")
+	}
+	return out
 }
 
 // monEvent carries one inbound RPC frame from the reader goroutine to
@@ -266,13 +327,34 @@ func (m *monitor) loop() error {
 	signal.Notify(sigchld, syscall.SIGCHLD)
 	defer signal.Stop(sigchld)
 
+	escalation := time.NewTimer(time.Hour)
+	defer escalation.Stop()
 	for {
+		escalation.Stop()
+		var next time.Time
+		for _, c := range m.children {
+			if !c.killAt.IsZero() && (next.IsZero() || c.killAt.Before(next)) {
+				next = c.killAt
+			}
+		}
+		var escalate <-chan time.Time
+		if !next.IsZero() {
+			escalation.Reset(time.Until(next))
+			escalate = escalation.C
+		}
 		select {
+		case <-escalate:
+			for _, c := range m.children {
+				if !c.killAt.IsZero() && !time.Now().Before(c.killAt) {
+					c.kill()
+				}
+			}
+			m.sweep(m.children, true)
 		case <-m.hup:
 			m.teardown()
 			return nil
 		case <-sigchld:
-			m.sweep(true)
+			m.sweep(m.children, true)
 		case ev := <-events:
 			if ev.err != nil {
 				// EOF, an I/O error, or a protocol error means the
@@ -281,7 +363,7 @@ func (m *monitor) loop() error {
 				return nil
 			}
 			m.handle(ev.f, ev.fds)
-			if m.broken {
+			if m.broken || m.gracefulClose {
 				m.teardown()
 				return nil
 			}
@@ -306,18 +388,25 @@ func (m *monitor) handle(f rpcFrame, fds []int) {
 	case opSignal:
 		closeFds(fds)
 		m.handleSignal(f)
+	case opTerminate:
+		closeFds(fds)
+		m.handleTerminate(f)
+	case opClose:
+		closeFds(fds)
+		m.gracefulClose = true
+		m.reply(rpcOKReply(f.ID, opClose))
+	case opKillAll:
+		closeFds(fds)
+		m.handleKillAll(f)
 	case opFdAck:
 		closeFds(fds)
-		if fd, ok := m.pendingFds[f.ID]; ok {
+		if fds, ok := m.pendingFds[f.ID]; ok {
 			delete(m.pendingFds, f.ID)
-			unix.Close(fd)
+			closeFds(fds)
 		}
 	case opDial:
 		closeFds(fds)
 		m.handleDial(f)
-	case opListen:
-		closeFds(fds)
-		m.handleListen(f)
 	default:
 		closeFds(fds)
 		m.reply(rpcErrReply(f.ID, f.Op, fmt.Errorf("unknown op %q", f.Op)))
@@ -367,9 +456,9 @@ func joinGids(gids []uint32) string {
 	return strings.Join(parts, ",")
 }
 
-// handleExec spawns one child, mapping the request's file descriptors
-// to the child's stdio. monExecOpDeadline bounds the op from dispatch
-// to the return of cmd.Start; it does not bound the child's lifetime.
+// handleExec spawns one child, mapping the request's file descriptors to
+// the child's stdio. If cmd.Start returns after monExecOpDeadline, the
+// child is killed and the request fails.
 func (m *monitor) handleExec(f rpcFrame, fds []int) {
 	start := time.Now()
 	fail := func(err error) {
@@ -471,6 +560,7 @@ func (m *monitor) handleExec(f rpcFrame, fds []int) {
 	}
 	// Its pgid is its pid. See monChildAttr.
 	m.children[cmd.Process.Pid] = &monChild{pgid: cmd.Process.Pid, id: f.ID}
+	m.exits.watch(cmd.Process.Pid)
 	m.reply(rpcExecReply(f.ID, cmd.Process.Pid))
 }
 
@@ -510,131 +600,66 @@ func (m *monitor) handleSignal(f rpcFrame) {
 	m.reply(rpcOKReply(f.ID, opSignal))
 }
 
+// handleTerminate schedules group termination before acknowledging the request.
+func (m *monitor) handleTerminate(f rpcFrame) {
+	c, ok := m.children[f.Pid]
+	if !ok || f.ChildID == 0 || c.id != f.ChildID {
+		m.reply(rpcErrReply(f.ID, opTerminate, fmt.Errorf("terminate: stale child handle")))
+		return
+	}
+	if f.Grace <= 0 {
+		m.reply(rpcErrReply(f.ID, opTerminate, fmt.Errorf("terminate: invalid grace period")))
+		return
+	}
+	c.beginTermination(f.Grace)
+	m.reply(rpcOKReply(f.ID, opTerminate))
+}
+
 // killGroup signals the process group pgid with kill(-pgid, sig), so
 // a child's descendants, such as a shell's subprocesses, die with it.
 func killGroup(pgid int, sig unix.Signal) error {
 	return unix.Kill(-pgid, sig)
 }
 
-// handleDial serves the dial op. A one-shot dialer child dials the
-// unix socket with the connection's bound identity, as documented in
-// fwdchild.go. The connected descriptor is relayed to tailscaled in
-// the reply.
+// handleDial serves the Unix -L dial op with the connection's bound
+// identity, returning a private data socket and lifetime pipe for the
+// relay child.
 func (m *monitor) handleDial(f rpcFrame) {
 	if f.Net != "unix" {
-		m.reply(rpcErrReply(f.ID, opDial, fmt.Errorf("dial: network %q not supported; dial is unix-only", f.Net)))
+		m.reply(rpcErrReply(f.ID, opDial, fmt.Errorf("dial: network %q not supported by ssh-monitor (unix only)", f.Net)))
 		return
 	}
-	if f.Addr == "" || !filepath.IsAbs(f.Addr) {
-		m.reply(rpcErrReply(f.ID, opDial, errors.New("dial: addr must be an absolute unix socket path")))
+	if err := validateFwdDial(f.Net, f.Addr); err != nil {
+		m.reply(rpcErrReply(f.ID, opDial, err))
 		return
 	}
-	m.fwdOp(f.ID, opDial, fwdChildSpec{op: "dial", net: "unix", addr: f.Addr}, func(string) rpcFrame {
-		return rpcOKReply(f.ID, opDial)
-	})
-}
-
-// handleListen serves the listen op. A one-shot listener child runs
-// with the bound identity. See fwdchild.go for the socket and dir
-// construction. The reply carries the resulting path or address.
-func (m *monitor) handleListen(f rpcFrame) {
-	spec := fwdChildSpec{op: "listen"}
-	switch {
-	case f.Agent:
-		spec.agent = true
-	case f.Net == "unix":
-		if f.Addr == "" || !filepath.IsAbs(f.Addr) {
-			m.reply(rpcErrReply(f.ID, opListen, errors.New("listen unix: addr must be an absolute socket path")))
-			return
-		}
-		spec.net, spec.addr, spec.unlink = "unix", f.Addr, f.Unlink
-	case f.Net == "tcp":
-		if f.Addr == "" {
-			m.reply(rpcErrReply(f.ID, opListen, errors.New("listen tcp: addr is required")))
-			return
-		}
-		spec.net, spec.addr = "tcp", f.Addr
-	default:
-		m.reply(rpcErrReply(f.ID, opListen, fmt.Errorf("listen: network %q not supported (unix, tcp, or agent)", f.Net)))
-		return
-	}
-	m.fwdOp(f.ID, opListen, spec, func(payload string) rpcFrame {
-		rl := rpcFrame{ID: f.ID, Op: opListen, OK: true}
-		switch {
-		case f.Agent:
-			// The path comes from the child, which runs as the
-			// connection's user, and tailscaled removes the socket's
-			// directory as root when the session closes. Only the shape
-			// the child is supposed to produce is acceptable.
-			if err := checkAgentSocketPath(payload); err != nil {
-				return rpcErrReply(f.ID, opListen, err)
-			}
-			rl.Path = payload // the agent socket path
-		case f.Net == "unix":
-			rl.Path = f.Addr // echo the bound path
-		case f.Net == "tcp":
-			rl.Addr = payload // echo the bound address (a 127.0.0.1:0 request yields the concrete port)
-		}
-		return rl
-	})
-}
-
-// checkAgentSocketPath validates the socket path a forwarding child
-// reports for the agent-forwarding listen op. The child runs as the
-// connection's user, and tailscaled removes the socket's directory as
-// root when the session closes, so a misbehaving child must not be able
-// to steer that removal elsewhere: the path must be a listener.sock
-// directly inside an auth-agent temp directory directly inside
-// agentDirRoot.
-func checkAgentSocketPath(p string) error {
-	if !filepath.IsAbs(p) {
-		return fmt.Errorf("agent socket path %q is not absolute", p)
-	}
-	if filepath.Base(p) != "listener.sock" {
-		return fmt.Errorf("agent socket path %q does not name listener.sock", p)
-	}
-	dir := filepath.Dir(p)
-	if filepath.Dir(dir) != agentDirRoot {
-		return fmt.Errorf("agent socket %q is not directly inside %s", p, agentDirRoot)
-	}
-	if base := filepath.Base(dir); !strings.HasPrefix(base, "auth-agent") {
-		return fmt.Errorf("agent socket %q is not inside an auth-agent directory", p)
-	}
-	return nil
-}
-
-// fwdOp runs one one-shot forwarding op. It spawns the child with the
-// bound identity, waits for its result under monFwdOpDeadline, and
-// relays the child's socket descriptor in the ok reply. The wait blocks
-// the loop for at most the deadline.
-func (m *monitor) fwdOp(id int64, op string, spec fwdChildSpec, reply func(payload string) rpcFrame) {
 	start := time.Now()
-	cmd, result, err := fwdSpawnChild(m, spec)
+	cmd, result, err := fwdSpawnChild(m, fwdChildSpec{op: "dial", net: "unix", addr: f.Addr})
 	if err != nil {
-		m.reply(rpcErrReply(id, op, err))
+		m.reply(rpcErrReply(f.ID, opDial, err))
 		return
 	}
 	child := &monChild{pgid: cmd.Process.Pid, oneshot: true}
 	m.children[cmd.Process.Pid] = child
-	ok, payload, fd, rerr := fwdReadResult(result, start.Add(monFwdOpDeadline))
+	ok, payload, fds, rerr := fwdReadResult(result, start.Add(monFwdOpDeadline), 2)
 	result.Close()
 	if rerr != nil {
 		m.killChild(child)
-		m.reply(rpcErrReply(id, op, fmt.Errorf("%s: %w", op, rerr)))
+		m.reply(rpcErrReply(f.ID, opDial, fmt.Errorf("%s: %w", opDial, rerr)))
 		return
 	}
 	if !ok {
 		// The child's failure reason is preserved verbatim. It is the
 		// child's own error, e.g. the kernel's EACCES for the bound user.
-		m.reply(rpcErrReply(id, op, errors.New(payload)))
+		m.reply(rpcErrReply(f.ID, opDial, errors.New(payload)))
 		return
 	}
-	// The child exits by itself right after its send. The sweep reaps
-	// it silently after its SIGCHLD.
-	m.replyFD(reply(payload), fd)
+	// The Unix dial child relays until the connection closes. The sweep
+	// silently reaps it after its SIGCHLD.
+	m.replyFD(rpcOKReply(f.ID, opDial), fds...)
 }
 
-// killChild SIGKILLs a one-shot child's group and reaps it with
+// killChild SIGKILLs a forwarding child's group and reaps it with
 // killGroupAndReap, a bounded non-blocking wait. A child that survives
 // SIGKILL for the budget is left in the table, reaped by the sweep
 // whenever it dies.
@@ -645,41 +670,61 @@ func (m *monitor) killChild(c *monChild) {
 	}
 }
 
-// replyFD writes a reply carrying one descriptor. On success the
-// descriptor stays open, parked in pendingFds until tailscaled's fdack:
-// on darwin, closing the sender's copy while the descriptor's only
-// reference is the in-flight SCM_RIGHTS message lets the kernel's
-// unix-socket GC reclaim the socket (receive side flushed, buffered
-// data discarded) before the receiver's recvmsg, producing a relayed
-// socket that reads EOF with its peer still alive. The receiver's
-// acknowledgment is what releases the hold. On a write failure the
-// channel is broken and the descriptor is closed here.
-func (m *monitor) replyFD(f rpcFrame, fd int) {
-	err := m.conn.writeFrame(f, fd)
+// replyFD writes a reply carrying descriptors. When
+// scmRightsNeedsFdAck is true, it retains the descriptors in
+// pendingFds until tailscaled acknowledges receipt. On Linux, it
+// closes the sender's copies immediately after writeFrame succeeds. A
+// write failure closes the descriptors and marks the RPC channel
+// broken.
+func (m *monitor) replyFD(f rpcFrame, fds ...int) {
+	err := m.conn.writeFrame(f, fds...)
 	if err != nil {
-		unix.Close(fd)
+		closeFds(fds)
 		m.broken = true
 		return
 	}
-	m.pendingFds[f.ID] = fd
+	if !scmRightsNeedsFdAck {
+		closeFds(fds)
+		return
+	}
+	m.pendingFds[f.ID] = fds
 }
 
-// sweep reaps exited children with wait4(WNOHANG) and drops them from
-// the child table. With notify set, it emits one unsolicited exit
-// notification per reaped pid.
-func (m *monitor) sweep(notify bool) {
-	for pid, c := range m.children {
+// sweep reaps exited children from the given set and removes them from both
+// the set and m.children. If notify is true, it reports session exit statuses.
+func (m *monitor) sweep(children map[int]*monChild, notify bool) {
+	m.exits.drain(m.children)
+	// Discard exit records of children reaped below, so none can be
+	// attributed to a later child reusing the pid.
+	defer m.exits.drain(m.children)
+	for pid, c := range children {
+		child := monitorProcess{PID: pid, ID: c.id}
+		if !c.killAt.IsZero() {
+			// Retain the leader until group SIGKILL, but report its
+			// exit as soon as it is known so the session can end
+			// without waiting out the grace period.
+			if !c.exited {
+				c.exitWS, c.exited = zombieWaitStatus(pid)
+			}
+			if notify && !c.oneshot && !c.notified && c.exited {
+				m.notifyExit(child, monExitCode(c.exitWS))
+				c.notified = true
+			}
+			continue
+		}
 		var ws unix.WaitStatus
 		wpid, err := unix.Wait4(pid, &ws, unix.WNOHANG, nil)
 		switch {
 		case err != nil:
 			// ECHILD means not our child or already reaped. Forget it
 			// either way.
+			delete(children, pid)
 			delete(m.children, pid)
 		case wpid == pid:
-			if notify && !c.oneshot {
-				m.notifyExit(monitorProcess{PID: pid, ID: c.id}, monExitCode(ws))
+			if notify && !c.oneshot && !c.notified {
+				m.notifyExit(child, monExitCode(ws))
 			}
+			delete(children, pid)
 			delete(m.children, pid)
 		}
 		// wpid == 0: still running.
@@ -729,58 +774,52 @@ func (m *monitor) notifyExit(child monitorProcess, code int) {
 	m.reply(rpcExitNotify(child, code))
 }
 
-// teardown is the monitor's orderly exit path, reached from RPC EOF, a
-// protocol error, or an external SIGHUP. It SIGHUPs every child group,
-// runs a brief bounded reap sweep, then SIGKILLs every group that
-// survived the HUP and reaps again. A session-level escalation timer
-// in sessmonitor.go, when one was scheduled, fails its Signal against
-// this closed RPC channel, so the monitor's own teardown performs the
-// SIGKILL. Children that survive even the SIGKILL are abandoned in
-// their own groups.
+// handleKillAll requires connection-wide termination at teardown.
+func (m *monitor) handleKillAll(f rpcFrame) {
+	m.killAll = true
+	m.reply(rpcOKReply(f.ID, opKillAll))
+}
+
+// teardown sends SIGHUP, waits for the grace period, then sends SIGKILL and reaps.
+// Graceful close targets forwarding children and sessions with pending termination.
+// RPC loss, external SIGHUP, and revocation target all children.
+// Leaders remain unreaped until SIGKILL to prevent PID and process-group reuse.
 func (m *monitor) teardown() {
-	// Release every descriptor parked for an fdack: the peer is going
-	// away or gone, so no acknowledgment will arrive.
-	for id, fd := range m.pendingFds {
-		unix.Close(fd)
+	// Close descriptors whose receipt has not been acknowledged.
+	for id, fds := range m.pendingFds {
+		closeFds(fds)
 		delete(m.pendingFds, id)
 	}
-	// Snapshot the pgid set at teardown entry. A group member can
-	// outlive its reaped leader, so the SIGKILL pass keys on this
-	// remembered set rather than on surviving table entries.
-	pgids := make(map[int]struct{}, len(m.children))
-	for _, c := range m.children {
-		pgids[c.pgid] = struct{}{}
-	}
-	for _, c := range m.children {
-		// ESRCH means already gone and the like. Nothing to do.
-		_ = killGroup(c.pgid, unix.SIGHUP)
-	}
-	deadline := time.Now().Add(monTeardownReap)
-	for len(m.children) > 0 && time.Now().Before(deadline) {
-		// Silent sweep. The peer is gone or going, so notifications
-		// have nowhere to go.
-		m.sweep(false)
-		if len(m.children) > 0 {
-			time.Sleep(20 * time.Millisecond)
+	toKill := make(map[int]*monChild, len(m.children))
+	killAll := !m.gracefulClose || m.broken || m.killAll
+	for pid, c := range m.children {
+		if killAll || c.id == 0 || !c.killAt.IsZero() {
+			toKill[pid] = c
 		}
 	}
-	if len(pgids) > 0 {
-		// SIGKILL every remembered group, those whose leader survived
-		// the HUP and those whose leader died to it, then run one more
-		// bounded silent reap sweep. Anything still alive after this is
-		// in uninterruptible state and is abandoned, orphaned in its
-		// own group.
-		for pgid := range pgids {
-			_ = killGroup(pgid, unix.SIGKILL)
+	if len(toKill) > 0 {
+		deadline := time.Now().Add(monTeardownReap)
+		for _, c := range toKill {
+			c.beginTermination(monTeardownReap)
+			if c.killAt.Before(deadline) {
+				deadline = c.killAt
+			}
+		}
+		// Allow SIGHUP handlers to run before SIGKILL. Keep leaders
+		// unreaped during the grace period to reserve their process groups.
+		time.Sleep(time.Until(deadline))
+		for _, c := range toKill {
+			c.kill()
 		}
 		deadline = time.Now().Add(monTeardownReap)
-		for len(m.children) > 0 && time.Now().Before(deadline) {
-			m.sweep(false)
-			if len(m.children) > 0 {
+		for len(toKill) > 0 && time.Now().Before(deadline) {
+			m.sweep(toKill, false)
+			if len(toKill) > 0 {
 				time.Sleep(20 * time.Millisecond)
 			}
 		}
 	}
+	m.exits.close()
 	m.conn.c.Close()
 }
 
