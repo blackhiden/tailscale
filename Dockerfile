@@ -23,9 +23,11 @@
 #
 #     $ docker build -t tailscale/tailscale .
 #
+# The image runs the tailscaled daemon by default (see ENTRYPOINT below).
+#
 # To run the tailscaled agent:
 #
-#     $ docker run -d --name=tailscaled -v /var/lib:/var/lib -v /dev/net/tun:/dev/net/tun --network=host --privileged tailscale/tailscale tailscaled
+#     $ docker run -d --name=tailscaled -v /var/lib:/var/lib -v /dev/net/tun:/dev/net/tun --network=host --privileged tailscale/tailscale
 #
 # To then log in:
 #
@@ -34,6 +36,10 @@
 # To see status:
 #
 #     $ docker exec tailscaled tailscale status
+#
+# To run the tailscale CLI instead of the daemon:
+#
+#     $ docker run --rm --entrypoint tailscale tailscale/tailscale status
 
 
 # Use Tailscale's Go toolchain (a fork of Go) as specified by the
@@ -101,7 +107,9 @@ FROM alpine:3.24
 # packages that are already installed, so upgrade them to pick up the fixes. See
 # https://github.com/tailscale/tailscale/issues/22858
 RUN apk upgrade --no-cache
-RUN apk add --no-cache ca-certificates iptables iproute2 ip6tables
+# iptables-legacy is needed for the legacy symlinks created below; without it
+# the iptables and ip6tables commands are dangling symlinks and unusable.
+RUN apk add --no-cache ca-certificates iptables iptables-legacy iproute2 ip6tables
 # Alpine 3.19 replaced legacy iptables with nftables based implementation.
 # Tailscale is used on some hosts that don't support nftables, such as Synology
 # NAS, so link iptables back to legacy version. Hosts that don't require legacy
@@ -114,3 +122,7 @@ COPY --from=build-env /go/bin/* /usr/local/bin/
 # For compat with the previous run.sh, although ideally you should be
 # using build_docker.sh which sets an entrypoint for the image.
 RUN mkdir /tailscale && ln -s /usr/local/bin/containerboot /tailscale/run.sh
+
+# Run the tailscaled daemon by default, so the image works without an explicit
+# command. Use `docker run --entrypoint tailscale ...` to run the CLI instead.
+ENTRYPOINT ["/usr/local/bin/tailscaled"]
